@@ -11,9 +11,22 @@ const SECONDS: f32 = 2.0;
 /// Samples per RMS block (100 ms at 48 kHz), giving 20 blocks for the 2 s render.
 const BLOCK: usize = 4800;
 
-/// Relative tolerance, with an absolute floor for near-silent blocks.
+/// Relative tolerance for the level metrics (`rms`, `peak`, per-block RMS), with an absolute floor
+/// for near-silent blocks. The board output is saturated, so these barely move across platforms
+/// and the tight bound is kept.
 const REL_TOL: f32 = 2e-3;
 const ABS_TOL: f32 = 1e-5;
+
+/// Relative tolerance for the per-block first-difference RMS.
+///
+/// This metric depends on the exact waveform shape of a clipped signal, so it is the most sensitive
+/// to floating-point differences between platforms: the references were calibrated on macOS
+/// (aarch64), while Linux and Windows (x86_64) use a different libm (`sin`, `exp`, `tanh`) and
+/// different FMA and vectorization choices. The first CI run on those platforms deviated by about
+/// 0.2% (0.5181 vs 0.5193, 0.5298 vs 0.5287). 2% leaves roughly a 10x margin over that, and is
+/// still far below any audible or behavioural change: a real change to a pedal parameter or to the
+/// DSP shifts this metric by several percent or more.
+const DIFF_REL_TOL: f32 = 2e-2;
 
 struct Golden {
     rms: f32,
@@ -63,8 +76,8 @@ fn diff_rms(x: &[f32]) -> f32 {
     rms(&d)
 }
 
-fn close(actual: f32, expected: f32) -> bool {
-    (actual - expected).abs() <= ABS_TOL.max(expected.abs() * REL_TOL)
+fn close(actual: f32, expected: f32, rel_tol: f32) -> bool {
+    (actual - expected).abs() <= ABS_TOL.max(expected.abs() * rel_tol)
 }
 
 fn write_wav(path: &std::path::Path, sig: &[f32]) {
@@ -107,16 +120,30 @@ fn render_offline_golden() {
         );
     }
 
-    assert!(
-        close(total_rms, GOLDEN.rms),
-        "rms {total_rms} != {}",
-        GOLDEN.rms
-    );
-    assert!(close(peak, GOLDEN.peak), "peak {peak} != {}", GOLDEN.peak);
+    // Collect every mismatch so a single run reports all deviating metrics, not only the first.
+    let mut failures: Vec<String> = Vec::new();
+    let mut check = |name: String, actual: f32, expected: f32, rel_tol: f32| {
+        if !close(actual, expected, rel_tol) {
+            let rel = (actual - expected).abs() / expected.abs().max(f32::MIN_POSITIVE);
+            failures.push(format!(
+                "{name}: {actual} != {expected} (relative diff {:.3}%, tolerance {:.3}%)",
+                rel * 100.0,
+                rel_tol * 100.0
+            ));
+        }
+    };
+
+    check("rms".to_string(), total_rms, GOLDEN.rms, REL_TOL);
+    check("peak".to_string(), peak, GOLDEN.peak, REL_TOL);
     for (i, (a, e)) in blocks.iter().zip(GOLDEN.block_rms.iter()).enumerate() {
-        assert!(close(*a, *e), "block {i} rms {a} != {e}");
+        check(format!("block {i} rms"), *a, *e, REL_TOL);
     }
     for (i, (a, e)) in diffs.iter().zip(GOLDEN.block_diff_rms.iter()).enumerate() {
-        assert!(close(*a, *e), "block {i} diff rms {a} != {e}");
+        check(format!("block {i} diff rms"), *a, *e, DIFF_REL_TOL);
     }
+    assert!(
+        failures.is_empty(),
+        "golden metrics out of tolerance:\n{}",
+        failures.join("\n")
+    );
 }

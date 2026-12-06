@@ -1259,8 +1259,10 @@ mod tests {
 
     #[test]
     fn config_dir_linux_prefers_absolute_xdg() {
-        let dir = config_dir_from("linux", os("/xdg"), home("/home/u"), None);
-        assert_eq!(dir, Some("/xdg".into()));
+        // A path with a root but no drive letter is not absolute on a Windows host.
+        let xdg = if cfg!(windows) { "C:/xdg" } else { "/xdg" };
+        let dir = config_dir_from("linux", os(xdg), home("/home/u"), None);
+        assert_eq!(dir, Some(xdg.into()));
         let dir = config_dir_from("linux", None, home("/home/u"), None);
         assert_eq!(dir, Some("/home/u/.config".into()));
         // Empty and relative values are ignored, per the XDG spec.
