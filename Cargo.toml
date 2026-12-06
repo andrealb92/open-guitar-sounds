@@ -1,0 +1,44 @@
+[workspace]
+members = [
+  "crates/ogs-core",
+  "crates/ogs-dsp",
+  "crates/ogs-pedals",
+  "crates/ogs-cab",
+  "crates/ogs-app",
+  "crates/ogs-plugin",
+  "xtask",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git", rev = "de421011f41a6d10fc8c7a6084e4f4dee0143683", features = ["assert_process_allocs", "standalone"] }
+nih_plug_vizia = { git = "https://github.com/robbert-vdh/nih-plug.git", rev = "de421011f41a6d10fc8c7a6084e4f4dee0143683" }
+nih_plug_xtask = { git = "https://github.com/robbert-vdh/nih-plug.git", rev = "de421011f41a6d10fc8c7a6084e4f4dee0143683" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+hound = "3.5"
+crossbeam-channel = "0.5"
+parking_lot = "0.12"
+
+rfd = "0.15"
+
+# internal
+ogs-core = { path = "crates/ogs-core" }
+ogs-dsp = { path = "crates/ogs-dsp" }
+ogs-pedals = { path = "crates/ogs-pedals" }
+ogs-cab = { path = "crates/ogs-cab" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[profile.profiling]
+inherits = "release"
+debug = true
+strip = "none"

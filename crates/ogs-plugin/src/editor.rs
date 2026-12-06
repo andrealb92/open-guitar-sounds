@@ -1,0 +1,1571 @@
+use nih_plug::prelude::*;
+use nih_plug_vizia::vizia::prelude::*;
+use nih_plug_vizia::widgets::param_base::ParamWidgetBase;
+use nih_plug_vizia::widgets::*;
+use nih_plug_vizia::{assets, create_vizia_editor, ViziaState, ViziaTheming};
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::i18n::{tr, Lang};
+use crate::params::OgsParams;
+use crate::ui;
+use crate::ui::theme::{CAB_DESCRIPTION, IO_ACCENT, PEDALS};
+use crate::ui::widgets::{
+    meter_fraction, Backdrop, Dim, Footswitch, Knob, Led, LevelMeter, Logo, Plate, METER_MIN_DB,
+};
+use crate::SharedState;
+use ogs_core::board::{index_to_order7, order7_to_index, Board};
+use ogs_core::preset::BoardPreset;
+use ogs_core::{NameMode, PEDAL_KINDS};
+
+#[derive(Lens, Clone)]
+pub struct Data {
+    params: Arc<OgsParams>,
+    shared: Arc<SharedState>,
+    gui: Arc<dyn GuiContext>,
+    /// Smoothed RMS and peak levels in dBFS, as drawn by the meters.
+    in_rms_db: f32,
+    out_rms_db: f32,
+    in_peak_db: f32,
+    out_peak_db: f32,
+    /// Peak readout text under each meter.
+    in_readout: String,
+    out_readout: String,
+    in_peak_hold: PeakHold,
+    out_peak_hold: PeakHold,
+    status: String,
+    selected_slot: usize,
+    learn_target_idx: usize,
+    /// True while a MIDI learn request is waiting for a controller.
+    learn_armed: bool,
+    /// Localized label for the currently selected MIDI learn target.
+    target_label: String,
+    /// Last language value seen by the Tick handler.
+    last_lang: i32,
+}
+
+#[derive(Clone, Debug)]
+struct LearnTargetDef {
+    prefix: &'static str,
+    label_key: &'static str,
+    target: ogs_core::midi::MidiTarget,
+}
+
+fn learn_targets() -> Vec<LearnTargetDef> {
+    use ogs_core::midi::MidiTarget as T;
+
+    fn param(
+        prefix: &'static str,
+        label_key: &'static str,
+        pedal: &'static str,
+        param: &'static str,
+    ) -> LearnTargetDef {
+        LearnTargetDef {
+            prefix,
+            label_key,
+            target: T::PedalParam {
+                pedal: pedal.into(),
+                param: param.into(),
+            },
+        }
+    }
+
+    fn bypass_with(prefix: &'static str, pedal: &'static str) -> LearnTargetDef {
+        LearnTargetDef {
+            prefix,
+            label_key: "bypass",
+            target: T::PedalBypass {
+                pedal: pedal.into(),
+            },
+        }
+    }
+
+    vec![
+        LearnTargetDef {
+            prefix: "",
+            label_key: "input_gain",
+            target: T::InputGain,
+        },
+        LearnTargetDef {
+            prefix: "",
+            label_key: "output_gain",
+            target: T::OutputGain,
+        },
+        bypass_with("OD", "green-overdrive"),
+        param("OD", "drive", "green-overdrive", "drive"),
+        param("OD", "tone", "green-overdrive", "tone"),
+        param("OD", "level", "green-overdrive", "level"),
+        bypass_with("DS", "amber-distortion"),
+        param("DS", "dist", "amber-distortion", "dist"),
+        param("DS", "tone", "amber-distortion", "tone"),
+        param("DS", "level", "amber-distortion", "level"),
+        bypass_with("CH", "blue-chorus-vibrato"),
+        param("CH", "rate", "blue-chorus-vibrato", "rate"),
+        param("CH", "depth", "blue-chorus-vibrato", "depth"),
+        param("CH", "level", "blue-chorus-vibrato", "level"),
+        bypass_with("PH", "phase-90"),
+        param("PH", "speed", "phase-90", "speed"),
+        bypass_with("AD", "analog-delay-2"),
+        param("AD", "rate", "analog-delay-2", "repeat_rate"),
+        param("AD", "echo", "analog-delay-2", "echo"),
+        param("AD", "intensity", "analog-delay-2", "intensity"),
+        bypass_with("DD", "digital-delay-3"),
+        param("DD", "time", "digital-delay-3", "time"),
+        param("DD", "feedback", "digital-delay-3", "feedback"),
+        param("DD", "level", "digital-delay-3", "level"),
+        bypass_with("CAB", "cab-sim"),
+        param("CAB", "low", "cab-sim", "low"),
+        param("CAB", "mid", "cab-sim", "mid"),
+        param("CAB", "high", "cab-sim", "high"),
+        param("CAB", "presence", "cab-sim", "presence"),
+        param("CAB", "output", "cab-sim", "output"),
+    ]
+}
+
+/// Localized display label for a MIDI learn target (for example `OD Drive`).
+fn learn_label(lang: i32, def: &LearnTargetDef) -> String {
+    let label = tr(lang, def.label_key);
+    if def.prefix.is_empty() {
+        label.to_string()
+    } else {
+        format!("{} {label}", def.prefix)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum UiMsg {
+    /// Slow housekeeping tick (about every 100 ms).
+    Tick,
+    /// Meter refresh (about every 33 ms).
+    Frame,
+    SavePreset,
+    LoadPreset,
+    MovePedalLeft(usize),
+    MovePedalRight(usize),
+    MidiLearnPrev,
+    MidiLearnNext,
+    MidiLearnArm,
+    MidiLearnCancel,
+    SetLanguage(i32),
+    SetNameMode(i32),
+}
+
+impl Model for Data {
+    fn event(&mut self, _cx: &mut EventContext, event: &mut Event) {
+        event.map(|msg: &UiMsg, _| match msg {
+            UiMsg::Tick => {
+                let lang = self.params.language.value();
+                if lang != self.last_lang {
+                    self.last_lang = lang;
+                    self.refresh_target_label(lang);
+                    self.status =
+                        tr(lang, "language_changed").replace("{lang}", Lang::from_i32(lang).name());
+                }
+                // The audio thread clears the learn target once a CC is bound. Never block the
+                // UI on the map: if the audio thread holds it, keep the previous state.
+                if let Some(map) = self.shared.midi_map.try_lock() {
+                    let armed = map.learn_target.is_some();
+                    drop(map);
+                    if learn_finished(self.learn_armed, armed) {
+                        self.status = tr(lang, "learn_done").to_string();
+                    }
+                    self.learn_armed = armed;
+                }
+                // Persist the MIDI map only when it changed (learn, preset load
+                // or Program Change); the plugin also saves it on unload.
+                self.shared.save_midi_map_if_dirty();
+            }
+            UiMsg::Frame => {
+                let inp = amp_to_db(self.shared.input_peak.load());
+                let outp = amp_to_db(self.shared.output_peak.load());
+                let inr = amp_to_db(self.shared.input_rms.load());
+                let outr = amp_to_db(self.shared.output_rms.load());
+                self.in_rms_db = fall(self.in_rms_db, inr, RMS_FALL_DB);
+                self.out_rms_db = fall(self.out_rms_db, outr, RMS_FALL_DB);
+                self.in_peak_db = self.in_peak_hold.update(inp);
+                self.out_peak_db = self.out_peak_hold.update(outp);
+                self.in_readout = db_text(self.in_peak_hold.max_db());
+                self.out_readout = db_text(self.out_peak_hold.max_db());
+            }
+            UiMsg::MovePedalLeft(i) => {
+                self.selected_slot = (*i).min(6);
+                move_selected(self, -1);
+            }
+            UiMsg::MovePedalRight(i) => {
+                self.selected_slot = (*i).min(6);
+                move_selected(self, 1);
+            }
+            UiMsg::SavePreset => {
+                let lang = self.params.language.value();
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Open Guitar Sounds Board", &["ogsboard"])
+                    .set_file_name("preset.ogsboard")
+                    .save_file()
+                {
+                    let board = board_from_params(&self.params);
+                    let midi_map = self.shared.midi_map.lock().clone();
+                    let name_mode = name_mode_from_param(self.params.name_mode.value());
+                    let preset = BoardPreset::new("Preset", board, midi_map, name_mode);
+                    match preset.save_json(&path) {
+                        Ok(_) => {
+                            *self.shared.last_loaded_preset.lock() =
+                                Some(path.display().to_string());
+                            self.status =
+                                tr(lang, "saved").replace("{path}", &path.display().to_string());
+                        }
+                        Err(e) => {
+                            self.status = tr(lang, "save_error").replace("{error}", e.as_str())
+                        }
+                    }
+                }
+            }
+            UiMsg::LoadPreset => {
+                let lang = self.params.language.value();
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Open Guitar Sounds Board", &["ogsboard"])
+                    .pick_file()
+                {
+                    match BoardPreset::load_json(&path) {
+                        Ok(preset) => {
+                            apply_preset_to_params(
+                                &self.params,
+                                &preset,
+                                self.gui.as_ref(),
+                                self.shared.as_ref(),
+                            );
+                            let mut midi_map = preset.midi_map.clone();
+                            // Keep the audio-thread learning buffer preallocated.
+                            midi_map.reserve_capacity();
+                            {
+                                // Mark dirty before releasing the lock: the
+                                // audio thread holds it while learning, so the
+                                // flag and the map can never disagree.
+                                let mut guard = self.shared.midi_map.lock();
+                                *guard = midi_map;
+                                self.shared.mark_midi_map_dirty();
+                            }
+                            // The loaded map replaces any pending learn: do not report it as
+                            // a completed learn on the next tick.
+                            self.learn_armed = false;
+                            *self.shared.last_loaded_preset.lock() =
+                                Some(path.display().to_string());
+                            self.status =
+                                tr(lang, "loaded").replace("{path}", &path.display().to_string());
+                        }
+                        Err(e) => {
+                            self.status = tr(lang, "load_error").replace("{error}", e.as_str())
+                        }
+                    }
+                }
+            }
+            UiMsg::MidiLearnPrev => {
+                let targets = learn_targets();
+                if self.learn_target_idx == 0 {
+                    self.learn_target_idx = targets.len().saturating_sub(1);
+                } else {
+                    self.learn_target_idx -= 1;
+                }
+                self.refresh_target_label(self.params.language.value());
+            }
+            UiMsg::MidiLearnNext => {
+                let targets = learn_targets();
+                if targets.is_empty() {
+                    return;
+                }
+                self.learn_target_idx = (self.learn_target_idx + 1) % targets.len();
+                self.refresh_target_label(self.params.language.value());
+            }
+            UiMsg::MidiLearnArm => {
+                let lang = self.params.language.value();
+                let targets = learn_targets();
+                if let Some(t) = targets.get(self.learn_target_idx) {
+                    let name = learn_label(lang, t);
+                    self.shared.midi_map.lock().begin_learn(t.target.clone());
+                    self.learn_armed = true;
+                    self.status = tr(lang, "learn_armed").replace("{target}", &name);
+                }
+            }
+            UiMsg::MidiLearnCancel => {
+                let lang = self.params.language.value();
+                self.shared.midi_map.lock().cancel_learn();
+                self.learn_armed = false;
+                self.status = tr(lang, "learn_cancelled").to_string();
+            }
+            UiMsg::SetLanguage(next) => {
+                let next = (*next).clamp(0, 2);
+                let setter = ParamSetter::new(self.gui.as_ref());
+                setter.begin_set_parameter(&self.params.language);
+                setter.set_parameter(&self.params.language, next);
+                setter.end_set_parameter(&self.params.language);
+                self.last_lang = next;
+                self.refresh_target_label(next);
+                self.status =
+                    tr(next, "language_changed").replace("{lang}", Lang::from_i32(next).name());
+            }
+            UiMsg::SetNameMode(mode) => {
+                let setter = ParamSetter::new(self.gui.as_ref());
+                setter.begin_set_parameter(&self.params.name_mode);
+                setter.set_parameter(&self.params.name_mode, (*mode).clamp(0, 2));
+                setter.end_set_parameter(&self.params.name_mode);
+            }
+        });
+    }
+}
+
+impl Data {
+    /// Refresh the localized learn target label and status line.
+    fn refresh_target_label(&mut self, lang: i32) {
+        let targets = learn_targets();
+        let name = targets
+            .get(self.learn_target_idx)
+            .map(|t| learn_label(lang, t))
+            .unwrap_or_else(|| "?".to_string());
+        self.target_label = name.clone();
+        self.status = format!("{}: {name}", tr(lang, "midi_target"));
+    }
+}
+
+/// True when a MIDI learn that was armed has just been completed by a CC.
+fn learn_finished(was_armed: bool, is_armed: bool) -> bool {
+    was_armed && !is_armed
+}
+
+/// Highest level the peak readout can show, in dBFS. The meter bar itself clamps at
+/// `METER_MAX_DB`, but the numeric readout keeps reporting overs.
+const READOUT_MAX_DB: f32 = 24.0;
+
+/// Convert a linear amplitude to dBFS. Silence, NaN and negative values map to -120 dB and
+/// infinite values saturate at `READOUT_MAX_DB`, so the meters can never latch onto a
+/// non-finite level.
+fn amp_to_db(v: f32) -> f32 {
+    if v.is_nan() || v <= 0.00001 {
+        -120.0
+    } else if v.is_infinite() {
+        READOUT_MAX_DB
+    } else {
+        (20.0 * v.log10()).min(READOUT_MAX_DB)
+    }
+}
+
+/// Meter fall rate of the RMS bar, in dB per frame (about 33 ms).
+const RMS_FALL_DB: f32 = 1.4;
+/// Meter fall rate of the peak marker once its hold time has elapsed, in dB per frame.
+const PEAK_FALL_DB: f32 = 0.9;
+/// Frames the peak marker is held before it starts to fall (about 1.3 s).
+const PEAK_HOLD_FRAMES: u32 = 40;
+
+/// Instant attack, linear-in-dB release.
+fn fall(current: f32, target: f32, rate: f32) -> f32 {
+    if target >= current {
+        target
+    } else {
+        (current - rate).max(target).max(METER_MIN_DB)
+    }
+}
+
+/// Peak marker with a hold time, plus the largest peak seen recently for the numeric readout.
+#[derive(Clone, Copy, Debug)]
+pub struct PeakHold {
+    db: f32,
+    frames_left: u32,
+    max_db: f32,
+    max_frames_left: u32,
+}
+
+impl Default for PeakHold {
+    fn default() -> Self {
+        Self {
+            db: METER_MIN_DB,
+            frames_left: 0,
+            max_db: f32::NEG_INFINITY,
+            max_frames_left: 0,
+        }
+    }
+}
+
+impl PeakHold {
+    fn update(&mut self, sample_db: f32) -> f32 {
+        if sample_db >= self.db {
+            self.db = sample_db;
+            self.frames_left = PEAK_HOLD_FRAMES;
+        } else if self.frames_left > 0 {
+            self.frames_left -= 1;
+        } else {
+            self.db = (self.db - PEAK_FALL_DB).max(sample_db).max(METER_MIN_DB);
+        }
+        // The readout keeps the loudest peak for a few seconds.
+        if sample_db >= self.max_db || self.max_frames_left == 0 {
+            self.max_db = sample_db;
+            self.max_frames_left = PEAK_HOLD_FRAMES * 3;
+        } else {
+            self.max_frames_left -= 1;
+        }
+        self.db
+    }
+
+    fn max_db(&self) -> f32 {
+        self.max_db
+    }
+}
+
+fn db_text(db: f32) -> String {
+    if db <= -90.0 {
+        "-inf dB".to_string()
+    } else {
+        format!("{db:+.1} dB")
+    }
+}
+
+fn move_selected(data: &mut Data, dir: i32) {
+    let idx = data.params.chain_order.value();
+    let mut order = index_to_order7(idx).to_vec();
+    // selected_slot = canonical pedal index
+    let pedal_idx = data.selected_slot.min(6);
+    let Some(pos) = order.iter().position(|&x| x == pedal_idx) else {
+        return;
+    };
+    let new_pos = pos as i32 + dir;
+    if new_pos < 0 || new_pos >= order.len() as i32 {
+        return;
+    }
+    let np = new_pos as usize;
+    order.swap(pos, np);
+    let mut arr = [0usize; 7];
+    arr.copy_from_slice(&order[..7]);
+    let new_idx = order7_to_index(&arr);
+    let setter = ParamSetter::new(data.gui.as_ref());
+    setter.begin_set_parameter(&data.params.chain_order);
+    setter.set_parameter(&data.params.chain_order, new_idx);
+    setter.end_set_parameter(&data.params.chain_order);
+    let names = ["OD", "DS", "CH", "PH", "DD", "AD", "CAB"];
+    let name = names.get(pedal_idx).copied().unwrap_or("?");
+    let lang = data.params.language.value();
+    data.status = tr(lang, "moved")
+        .replace("{name}", name)
+        .replace("{from}", &(pos + 1).to_string())
+        .replace("{to}", &(np + 1).to_string());
+}
+
+fn name_mode_from_param(v: i32) -> NameMode {
+    match v {
+        0 => NameMode::Generic,
+        1 => NameMode::Inspired,
+        _ => NameMode::Both,
+    }
+}
+
+/// Derive the canonical 7-pedal chain order from a board's slot list.
+///
+/// Each slot maps to its index in `PEDAL_KINDS`. Duplicated or unknown kinds are
+/// skipped, and any remaining slots are filled with the missing canonical indices
+/// in ascending order. The result is always a permutation of `0..7`.
+fn order_from_board(b: &Board) -> [usize; 7] {
+    let mut order = [0usize; 7];
+    let mut used = [false; 7];
+    let mut count = 0usize;
+
+    for slot in &b.slots {
+        if count == 7 {
+            break;
+        }
+        let Some(idx) = PEDAL_KINDS.iter().position(|k| *k == slot.kind) else {
+            continue;
+        };
+        if used[idx] {
+            continue;
+        }
+        used[idx] = true;
+        order[count] = idx;
+        count += 1;
+    }
+
+    for (idx, is_used) in used.iter_mut().enumerate() {
+        if count == 7 {
+            break;
+        }
+        if !*is_used {
+            *is_used = true;
+            order[count] = idx;
+            count += 1;
+        }
+    }
+
+    order
+}
+
+fn board_from_params(p: &OgsParams) -> Board {
+    let mut board = Board::default();
+    // apply order
+    let order = index_to_order7(p.chain_order.value());
+    let mut ids = Vec::new();
+    for i in order {
+        if let Some(k) = PEDAL_KINDS.get(i) {
+            ids.push(k.id().to_string());
+        }
+    }
+    board.set_order_from_ids(&ids);
+
+    board.input_gain_db = p.input_gain.value();
+    board.output_gain_db = p.output_gain.value();
+
+    let set = |board: &mut Board, kind_idx: usize, enabled: bool, params: &[(&str, f32)]| {
+        let kind = PEDAL_KINDS[kind_idx];
+        if let Some(slot) = board.slot_mut(kind) {
+            slot.enabled = enabled;
+            for (id, v) in params {
+                slot.set(id, *v);
+            }
+        }
+    };
+    set(
+        &mut board,
+        0,
+        p.gd_on.value(),
+        &[
+            ("drive", p.gd_drive.value()),
+            ("tone", p.gd_tone.value()),
+            ("level", p.gd_level.value()),
+        ],
+    );
+    set(
+        &mut board,
+        1,
+        p.as_on.value(),
+        &[
+            ("dist", p.as_dist.value()),
+            ("tone", p.as_tone.value()),
+            ("level", p.as_level.value()),
+        ],
+    );
+    set(
+        &mut board,
+        2,
+        p.ch_on.value(),
+        &[
+            ("rate", p.ch_rate.value()),
+            ("depth", p.ch_depth.value()),
+            ("level", p.ch_level.value()),
+            ("mode", if p.ch_vibrato.value() { 1.0 } else { 0.0 }),
+        ],
+    );
+    set(
+        &mut board,
+        3,
+        p.ph_on.value(),
+        &[("speed", p.ph_speed.value())],
+    );
+    // Canonical slot 4 is Digital Delay 3.
+    set(
+        &mut board,
+        4,
+        p.dd_on.value(),
+        &[
+            ("time", p.dd_time.value()),
+            ("feedback", p.dd_feedback.value()),
+            ("level", p.dd_level.value()),
+            ("hold", if p.dd_hold.value() { 1.0 } else { 0.0 }),
+        ],
+    );
+    // Canonical slot 5 is Analog Delay 2.
+    set(
+        &mut board,
+        5,
+        p.ad_on.value(),
+        &[
+            ("repeat_rate", p.ad_rate.value()),
+            ("echo", p.ad_echo.value()),
+            ("intensity", p.ad_intensity.value()),
+        ],
+    );
+    set(
+        &mut board,
+        6,
+        p.cab_on.value(),
+        &[
+            ("low", p.cab_low.value()),
+            ("mid", p.cab_mid.value()),
+            ("high", p.cab_high.value()),
+            ("presence", p.cab_presence.value()),
+            ("output", p.cab_output.value()),
+        ],
+    );
+    board
+}
+
+fn apply_preset_to_params(
+    p: &OgsParams,
+    preset: &BoardPreset,
+    gui: &dyn GuiContext,
+    shared: &SharedState,
+) {
+    let setter = ParamSetter::new(gui);
+    fn set_float(setter: &ParamSetter, param: &FloatParam, value: f32) {
+        setter.begin_set_parameter(param);
+        setter.set_parameter(param, value);
+        setter.end_set_parameter(param);
+    }
+    fn set_bool(setter: &ParamSetter, param: &BoolParam, value: bool) {
+        setter.begin_set_parameter(param);
+        setter.set_parameter(param, value);
+        setter.end_set_parameter(param);
+    }
+    fn set_int(setter: &ParamSetter, param: &IntParam, value: i32) {
+        setter.begin_set_parameter(param);
+        setter.set_parameter(param, value);
+        setter.end_set_parameter(param);
+    }
+
+    let b = &preset.board;
+    set_float(&setter, &p.input_gain, b.input_gain_db);
+    set_float(&setter, &p.output_gain, b.output_gain_db);
+
+    // name mode
+    let nm = match preset.name_mode {
+        NameMode::Generic => 0,
+        NameMode::Inspired => 1,
+        NameMode::Both => 2,
+    };
+    set_int(&setter, &p.name_mode, nm);
+
+    // order
+    let order = order_from_board(b);
+    set_int(&setter, &p.chain_order, order7_to_index(&order));
+
+    if let Some(s) = b.slot(ogs_core::PedalKind::GreenOverdrive) {
+        set_bool(&setter, &p.gd_on, s.enabled);
+        // Old presets carried the Tube Screamer params under "dist".
+        set_float(
+            &setter,
+            &p.gd_drive,
+            s.get("drive").or_else(|| s.get("dist")).unwrap_or(0.4),
+        );
+        set_float(&setter, &p.gd_tone, s.get("tone").unwrap_or(0.55));
+        set_float(&setter, &p.gd_level, s.get("level").unwrap_or(0.5));
+    }
+    if let Some(s) = b.slot(ogs_core::PedalKind::AmberDistortion) {
+        set_bool(&setter, &p.as_on, s.enabled);
+        // Old presets carried the DS-1 params under "drive".
+        set_float(
+            &setter,
+            &p.as_dist,
+            s.get("dist").or_else(|| s.get("drive")).unwrap_or(0.5),
+        );
+        set_float(&setter, &p.as_tone, s.get("tone").unwrap_or(0.5));
+        set_float(&setter, &p.as_level, s.get("level").unwrap_or(0.5));
+    }
+    if let Some(s) = b.slot(ogs_core::PedalKind::BlueChorusVibrato) {
+        set_bool(&setter, &p.ch_on, s.enabled);
+        set_float(&setter, &p.ch_rate, s.get("rate").unwrap_or(0.35));
+        set_float(&setter, &p.ch_depth, s.get("depth").unwrap_or(0.5));
+        set_float(&setter, &p.ch_level, s.get("level").unwrap_or(0.7));
+        set_bool(&setter, &p.ch_vibrato, s.get("mode").unwrap_or(0.0) >= 0.5);
+    }
+    if let Some(s) = b.slot(ogs_core::PedalKind::Phase90) {
+        set_bool(&setter, &p.ph_on, s.enabled);
+        set_float(&setter, &p.ph_speed, s.get("speed").unwrap_or(0.35));
+    }
+    if let Some(s) = b.slot(ogs_core::PedalKind::AnalogDelay2) {
+        set_bool(&setter, &p.ad_on, s.enabled);
+        set_float(&setter, &p.ad_rate, s.get("repeat_rate").unwrap_or(0.35));
+        set_float(&setter, &p.ad_echo, s.get("echo").unwrap_or(0.35));
+        set_float(&setter, &p.ad_intensity, s.get("intensity").unwrap_or(0.4));
+    }
+    if let Some(s) = b.slot(ogs_core::PedalKind::DigitalDelay3) {
+        set_bool(&setter, &p.dd_on, s.enabled);
+        set_float(&setter, &p.dd_time, s.get("time").unwrap_or(0.35));
+        set_float(&setter, &p.dd_feedback, s.get("feedback").unwrap_or(0.35));
+        set_float(&setter, &p.dd_level, s.get("level").unwrap_or(0.4));
+        set_bool(&setter, &p.dd_hold, s.get("hold").unwrap_or(0.0) >= 0.5);
+    }
+    if let Some(s) = b.slot(ogs_core::PedalKind::CabSim) {
+        set_bool(&setter, &p.cab_on, s.enabled);
+        set_float(&setter, &p.cab_low, s.get("low").unwrap_or(0.5));
+        set_float(&setter, &p.cab_mid, s.get("mid").unwrap_or(0.5));
+        set_float(&setter, &p.cab_high, s.get("high").unwrap_or(0.5));
+        set_float(&setter, &p.cab_presence, s.get("presence").unwrap_or(0.5));
+        set_float(&setter, &p.cab_output, s.get("output").unwrap_or(0.5));
+    }
+
+    // Parameters are written now, but the wrapper or host may queue the write,
+    // so the audio thread can still see the old values in the current block.
+    // The force flag makes the next sync re-apply everything, and the value
+    // diff picks up the new values on the following block. That is what
+    // guarantees the chain order of a UI preset reaches the board even when its
+    // index equals the current one.
+    shared
+        .force_param_sync
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Window size in logical pixels.
+const WINDOW_W: u32 = 1320;
+const WINDOW_H: u32 = 790;
+/// Initial uniform scale so the whole editor fits on laptop screens next to the Dock.
+const DEFAULT_SCALE: f64 = 0.86;
+/// Size of one pedal enclosure.
+const PEDAL_W: f32 = 246.0;
+const PEDAL_H: f32 = 284.0;
+
+pub fn default_state() -> Arc<ViziaState> {
+    ViziaState::new_with_default_scale_factor(|| (WINDOW_W, WINDOW_H), DEFAULT_SCALE)
+}
+
+/// The "on" parameter of the pedal with the given canonical index.
+fn on_param(p: &OgsParams, idx: usize) -> &BoolParam {
+    match idx {
+        0 => &p.gd_on,
+        1 => &p.as_on,
+        2 => &p.ch_on,
+        3 => &p.ph_on,
+        4 => &p.dd_on,
+        5 => &p.ad_on,
+        _ => &p.cab_on,
+    }
+}
+
+pub fn create(
+    params: Arc<OgsParams>,
+    editor_state: Arc<ViziaState>,
+    shared: Arc<SharedState>,
+) -> Option<Box<dyn Editor>> {
+    create_vizia_editor(editor_state, ViziaTheming::Custom, move |cx, gui| {
+        assets::register_noto_sans_light(cx);
+        assets::register_noto_sans_thin(cx);
+        assets::register_noto_sans_regular(cx);
+        assets::register_noto_sans_bold(cx);
+        if let Err(err) = cx.add_stylesheet(ui::STYLE) {
+            nih_error!("Failed to load the editor style sheet: {err:?}");
+        }
+
+        let lang = params.language.value();
+        let initial_target = learn_targets()
+            .first()
+            .map(|t| learn_label(lang, t))
+            .unwrap_or_else(|| "?".to_string());
+
+        Data {
+            params: params.clone(),
+            shared: shared.clone(),
+            gui: gui.clone(),
+            in_rms_db: METER_MIN_DB,
+            out_rms_db: METER_MIN_DB,
+            in_peak_db: METER_MIN_DB,
+            out_peak_db: METER_MIN_DB,
+            in_readout: String::from("-inf"),
+            out_readout: String::from("-inf"),
+            in_peak_hold: PeakHold::default(),
+            out_peak_hold: PeakHold::default(),
+            status: tr(lang, "ready").to_string(),
+            selected_slot: 0,
+            learn_target_idx: 0,
+            learn_armed: false,
+            target_label: initial_target,
+            last_lang: lang,
+        }
+        .build(cx);
+
+        // Frame timer: meters refresh every ~33 ms and the slower housekeeping tick every
+        // third frame (~100 ms).
+        cx.spawn(|proxy| {
+            let mut frame: u32 = 0;
+            loop {
+                std::thread::sleep(Duration::from_millis(33));
+                if proxy.emit(UiMsg::Frame).is_err() {
+                    break;
+                }
+                frame = frame.wrapping_add(1);
+                if frame.is_multiple_of(3) && proxy.emit(UiMsg::Tick).is_err() {
+                    break;
+                }
+            }
+        });
+
+        ZStack::new(cx, |cx| {
+            Backdrop::new(cx).position_type(PositionType::SelfDirected);
+
+            // Everything that shows text is rebuilt when the language or name mode changes, so
+            // labels can be plain strings instead of per-label lenses.
+            Binding::new(cx, Data::params.map(|p| p.language.value()), |cx, lang| {
+                let lang = lang.get(cx);
+                Binding::new(
+                    cx,
+                    Data::params.map(|p| p.name_mode.value()),
+                    move |cx, mode| {
+                        let mode = name_mode_from_param(mode.get(cx));
+                        VStack::new(cx, |cx| {
+                            header(cx, lang);
+                            chain_strip(cx, lang);
+                            HStack::new(cx, |cx| {
+                                io_strip(
+                                    cx,
+                                    tr(lang, "input_gain"),
+                                    |p| &p.input_gain,
+                                    Data::in_rms_db,
+                                    Data::in_peak_db,
+                                    Data::in_readout,
+                                );
+                                rack(cx, lang, mode);
+                                io_strip(
+                                    cx,
+                                    tr(lang, "output_gain"),
+                                    |p| &p.output_gain,
+                                    Data::out_rms_db,
+                                    Data::out_peak_db,
+                                    Data::out_readout,
+                                );
+                            })
+                            .col_between(Pixels(16.0))
+                            .height(Stretch(1.0));
+                            footer(cx);
+                        })
+                        .child_space(Pixels(20.0))
+                        .row_between(Pixels(14.0));
+                    },
+                );
+            });
+        })
+        .class("app");
+    })
+}
+
+/// The top bar: brand, preset buttons, pedal naming and language selectors.
+fn header(cx: &mut Context, lang: i32) {
+    HStack::new(cx, |cx| {
+        Logo::new(cx)
+            .width(Pixels(34.0))
+            .height(Pixels(38.0))
+            .top(Stretch(1.0))
+            .bottom(Stretch(1.0));
+        VStack::new(cx, |cx| {
+            Label::new(cx, "OPEN GUITAR SOUNDS").class("brand-title");
+            Label::new(cx, tr(lang, "tagline")).class("brand-sub");
+        })
+        .height(Auto)
+        .top(Stretch(1.0))
+        .bottom(Stretch(1.0))
+        .row_between(Pixels(1.0))
+        .left(Pixels(12.0));
+
+        Element::new(cx).width(Stretch(1.0)).height(Pixels(1.0));
+
+        // Presets.
+        VStack::new(cx, |cx| {
+            Label::new(cx, tr(lang, "preset")).class("group-label");
+            HStack::new(cx, |cx| {
+                Button::new(
+                    cx,
+                    |cx| cx.emit(UiMsg::SavePreset),
+                    |cx| Label::new(cx, tr(lang, "save")),
+                )
+                .class("btn");
+                Button::new(
+                    cx,
+                    |cx| cx.emit(UiMsg::LoadPreset),
+                    |cx| Label::new(cx, tr(lang, "load")),
+                )
+                .class("btn");
+            })
+            .col_between(Pixels(6.0))
+            .height(Auto);
+        })
+        .height(Auto)
+        .row_between(Pixels(4.0))
+        .right(Pixels(26.0));
+
+        // Pedal naming.
+        VStack::new(cx, |cx| {
+            Label::new(cx, tr(lang, "name_mode")).class("group-label");
+            HStack::new(cx, |cx| {
+                for (value, key) in [
+                    (0, "names_generic"),
+                    (1, "names_inspired"),
+                    (2, "names_both"),
+                ] {
+                    Button::new(
+                        cx,
+                        move |cx| cx.emit(UiMsg::SetNameMode(value)),
+                        move |cx| Label::new(cx, tr(lang, key)),
+                    )
+                    .class("seg-btn")
+                    .width(Pixels(78.0))
+                    .toggle_class("first", value == 0)
+                    .toggle_class("last", value == 2)
+                    .checked(Data::params.map(move |p| p.name_mode.value() == value));
+                }
+            })
+            .height(Auto);
+        })
+        .height(Auto)
+        .row_between(Pixels(4.0))
+        .right(Pixels(26.0));
+
+        // Language.
+        VStack::new(cx, |cx| {
+            Label::new(cx, tr(lang, "language")).class("group-label");
+            HStack::new(cx, |cx| {
+                for (value, text) in [(0, "EN"), (1, "PT"), (2, "ES")] {
+                    Button::new(
+                        cx,
+                        move |cx| cx.emit(UiMsg::SetLanguage(value)),
+                        move |cx| Label::new(cx, text),
+                    )
+                    .class("seg-btn")
+                    .toggle_class("first", value == 0)
+                    .toggle_class("last", value == 2)
+                    .checked(Data::params.map(move |p| p.language.value() == value));
+                }
+            })
+            .height(Auto);
+        })
+        .height(Auto)
+        .row_between(Pixels(4.0));
+    })
+    .height(Pixels(58.0));
+}
+
+/// A compact strip that shows the signal flow and lets the user bypass each pedal.
+fn chain_strip(cx: &mut Context, lang: i32) {
+    HStack::new(cx, |cx| {
+        Label::new(cx, tr(lang, "input_short"))
+            .class("chain-end")
+            .left(Pixels(18.0))
+            .right(Pixels(12.0))
+            .top(Stretch(1.0))
+            .bottom(Stretch(1.0));
+        Binding::new(
+            cx,
+            Data::params.map(|p| p.chain_order.value()),
+            |cx, order| {
+                let order = index_to_order7(order.get(cx));
+                for idx in order {
+                    let spec = PEDALS[idx];
+                    Label::new(cx, "›")
+                        .class("chain-arrow")
+                        .left(Pixels(8.0))
+                        .right(Pixels(8.0))
+                        .top(Stretch(1.0))
+                        .bottom(Stretch(1.0));
+                    ParamButton::new(cx, Data::params, move |p| on_param(p, idx))
+                        .with_label(spec.short)
+                        .class("chain-node")
+                        .top(Stretch(1.0))
+                        .bottom(Stretch(1.0));
+                }
+            },
+        );
+        Label::new(cx, "›")
+            .class("chain-arrow")
+            .left(Pixels(8.0))
+            .right(Pixels(8.0))
+            .top(Stretch(1.0))
+            .bottom(Stretch(1.0));
+        Label::new(cx, tr(lang, "output_short"))
+            .class("chain-end")
+            .top(Stretch(1.0))
+            .bottom(Stretch(1.0));
+    })
+    .class("chain-strip");
+}
+
+/// The pedal rack: seven pedals in signal-chain order plus the MIDI panel.
+fn rack(cx: &mut Context, lang: i32, mode: NameMode) {
+    Binding::new(
+        cx,
+        Data::params.map(|p| p.chain_order.value()),
+        move |cx, order| {
+            let order = index_to_order7(order.get(cx));
+            VStack::new(cx, |cx| {
+                HStack::new(cx, |cx| {
+                    for (pos, &idx) in order.iter().enumerate().take(4) {
+                        pedal(cx, lang, mode, idx, pos);
+                    }
+                })
+                .col_between(Pixels(14.0))
+                .height(Pixels(PEDAL_H));
+                HStack::new(cx, |cx| {
+                    for (pos, &idx) in order.iter().enumerate().skip(4) {
+                        pedal(cx, lang, mode, idx, pos);
+                    }
+                    midi_card(cx, lang);
+                })
+                .col_between(Pixels(14.0))
+                .height(Pixels(PEDAL_H));
+            })
+            .row_between(Pixels(16.0))
+            .width(Pixels(PEDAL_W * 4.0 + 14.0 * 3.0));
+        },
+    );
+}
+
+/// Draw the pedal with canonical index `idx` at chain position `pos` (0-based).
+fn pedal(cx: &mut Context, lang: i32, mode: NameMode, idx: usize, pos: usize) {
+    let spec = PEDALS[idx];
+    let palette = spec.palette;
+    let accent = palette.accent;
+    // Product and model names stay stable across languages; only the descriptive CAB text is
+    // translated.
+    let inspired = if spec.inspired == CAB_DESCRIPTION {
+        tr(lang, "cab_description").to_string()
+    } else {
+        spec.inspired.to_string()
+    };
+
+    let (title, subtitle) = match mode {
+        NameMode::Generic => (spec.name.to_string(), String::new()),
+        NameMode::Inspired => (inspired.clone(), String::new()),
+        NameMode::Both => (
+            spec.name.to_string(),
+            tr(lang, "inspired_by").replace("{model}", &inspired),
+        ),
+    };
+
+    ZStack::new(cx, |cx| {
+        Plate::new(cx, palette).position_type(PositionType::SelfDirected);
+
+        VStack::new(cx, |cx| {
+            // Header: position badge, name, reorder buttons and bypass LED.
+            HStack::new(cx, |cx| {
+                Label::new(cx, &format!("{}", pos + 1))
+                    .class("pedal-index")
+                    .class("dim-text")
+                    .width(Pixels(14.0));
+                VStack::new(cx, |cx| {
+                    Label::new(cx, &title).class("pedal-title");
+                    if !subtitle.is_empty() {
+                        Label::new(cx, &subtitle)
+                            .class("pedal-sub")
+                            .class("dim-text");
+                    }
+                })
+                .height(Auto)
+                .row_between(Pixels(1.0))
+                .width(Stretch(1.0));
+            })
+            .col_between(Pixels(4.0))
+            .height(Pixels(34.0));
+
+            // Controls.
+            VStack::new(cx, |cx| {
+                pedal_controls(cx, lang, idx, accent);
+            })
+            .height(Stretch(1.0))
+            .child_top(Stretch(1.0))
+            .child_bottom(Stretch(1.0))
+            .row_between(Pixels(6.0));
+
+            // Reorder buttons around the LED and footswitch.
+            HStack::new(cx, |cx| {
+                if pos > 0 {
+                    Button::new(
+                        cx,
+                        move |cx| cx.emit(UiMsg::MovePedalLeft(idx)),
+                        |cx| Label::new(cx, "‹"),
+                    )
+                    .class("move-btn")
+                    .top(Stretch(1.0))
+                    .bottom(Stretch(1.0));
+                } else {
+                    Element::new(cx)
+                        .width(Pixels(22.0))
+                        .height(Pixels(1.0))
+                        .hoverable(false);
+                }
+                Element::new(cx)
+                    .width(Stretch(1.0))
+                    .height(Pixels(1.0))
+                    .hoverable(false);
+                Led::new(
+                    cx,
+                    Data::params.map(move |p| on_param(p, idx).value()),
+                    accent,
+                )
+                .width(Pixels(10.0))
+                .height(Pixels(10.0))
+                .top(Stretch(1.0))
+                .bottom(Stretch(1.0))
+                .right(Pixels(14.0));
+                Footswitch::new(cx, Data::params, move |p| on_param(p, idx))
+                    .width(Pixels(44.0))
+                    .height(Pixels(44.0));
+                Element::new(cx)
+                    .width(Pixels(24.0))
+                    .height(Pixels(1.0))
+                    .hoverable(false);
+                Element::new(cx)
+                    .width(Stretch(1.0))
+                    .height(Pixels(1.0))
+                    .hoverable(false);
+                if pos < 6 {
+                    Button::new(
+                        cx,
+                        move |cx| cx.emit(UiMsg::MovePedalRight(idx)),
+                        |cx| Label::new(cx, "›"),
+                    )
+                    .class("move-btn")
+                    .top(Stretch(1.0))
+                    .bottom(Stretch(1.0));
+                } else {
+                    Element::new(cx)
+                        .width(Pixels(22.0))
+                        .height(Pixels(1.0))
+                        .hoverable(false);
+                }
+            })
+            .height(Pixels(48.0));
+        })
+        .position_type(PositionType::SelfDirected)
+        .child_space(Pixels(16.0))
+        .row_between(Pixels(2.0));
+
+        Dim::new(cx, Data::params.map(move |p| !on_param(p, idx).value()))
+            .position_type(PositionType::SelfDirected);
+    })
+    .class(palette.class)
+    .width(Pixels(PEDAL_W))
+    .height(Pixels(PEDAL_H));
+}
+
+/// The knobs and toggles of one pedal.
+fn pedal_controls(cx: &mut Context, lang: i32, idx: usize, accent: [u8; 3]) {
+    match idx {
+        0 => knob_row(cx, |cx| {
+            knob_cell(cx, lang, "drive", 62.0, accent, |p| &p.gd_drive);
+            knob_cell(cx, lang, "tone", 62.0, accent, |p| &p.gd_tone);
+            knob_cell(cx, lang, "level", 62.0, accent, |p| &p.gd_level);
+        }),
+        1 => knob_row(cx, |cx| {
+            knob_cell(cx, lang, "dist", 62.0, accent, |p| &p.as_dist);
+            knob_cell(cx, lang, "tone", 62.0, accent, |p| &p.as_tone);
+            knob_cell(cx, lang, "level", 62.0, accent, |p| &p.as_level);
+        }),
+        2 => {
+            knob_row(cx, |cx| {
+                knob_cell(cx, lang, "rate", 62.0, accent, |p| &p.ch_rate);
+                knob_cell(cx, lang, "depth", 62.0, accent, |p| &p.ch_depth);
+                knob_cell(cx, lang, "level", 62.0, accent, |p| &p.ch_level);
+            });
+            pill(cx, tr(lang, "vibrato"), |cx| {
+                ParamButton::new(cx, Data::params, |p| &p.ch_vibrato)
+            });
+        }
+        3 => knob_row(cx, |cx| {
+            knob_cell(cx, lang, "speed", 96.0, accent, |p| &p.ph_speed);
+        }),
+        4 => {
+            knob_row(cx, |cx| {
+                knob_cell(cx, lang, "time", 62.0, accent, |p| &p.dd_time);
+                knob_cell(cx, lang, "feedback", 62.0, accent, |p| &p.dd_feedback);
+                knob_cell(cx, lang, "e_level", 62.0, accent, |p| &p.dd_level);
+            });
+            pill(cx, tr(lang, "hold"), |cx| {
+                ParamButton::new(cx, Data::params, |p| &p.dd_hold)
+            });
+        }
+        5 => knob_row(cx, |cx| {
+            knob_cell(cx, lang, "rate", 62.0, accent, |p| &p.ad_rate);
+            knob_cell(cx, lang, "echo", 62.0, accent, |p| &p.ad_echo);
+            knob_cell(cx, lang, "intensity", 62.0, accent, |p| &p.ad_intensity);
+        }),
+        _ => {
+            knob_row(cx, |cx| {
+                knob_cell(cx, lang, "low", 46.0, accent, |p| &p.cab_low);
+                knob_cell(cx, lang, "mid", 46.0, accent, |p| &p.cab_mid);
+                knob_cell(cx, lang, "high", 46.0, accent, |p| &p.cab_high);
+            });
+            knob_row(cx, |cx| {
+                knob_cell(cx, lang, "presence", 46.0, accent, |p| &p.cab_presence);
+                knob_cell(cx, lang, "output", 46.0, accent, |p| &p.cab_output);
+            });
+        }
+    }
+}
+
+fn knob_row<F: FnOnce(&mut Context)>(cx: &mut Context, content: F) {
+    HStack::new(cx, content)
+        .height(Auto)
+        .child_left(Stretch(1.0))
+        .child_right(Stretch(1.0))
+        .col_between(Pixels(2.0));
+}
+
+/// A labelled knob with a value readout underneath.
+fn knob_cell<F>(
+    cx: &mut Context,
+    lang: i32,
+    key: &'static str,
+    size: f32,
+    accent: [u8; 3],
+    param: F,
+) where
+    F: 'static + Copy + Fn(&Arc<OgsParams>) -> &FloatParam,
+{
+    VStack::new(cx, |cx| {
+        Label::new(cx, tr(lang, key))
+            .class("knob-label")
+            .class("dim-text")
+            .width(Stretch(1.0))
+            .text_align(TextAlign::Center);
+        Knob::new(cx, Data::gui.get(cx), Data::params, param, accent)
+            .width(Pixels(size))
+            .height(Pixels(size))
+            .left(Stretch(1.0))
+            .right(Stretch(1.0));
+        Label::new(
+            cx,
+            ParamWidgetBase::make_lens(Data::params, param, |p| {
+                p.normalized_value_to_string(p.modulated_normalized_value(), true)
+            }),
+        )
+        .class("knob-value")
+        .class("dim-text")
+        .width(Stretch(1.0))
+        .text_align(TextAlign::Center);
+    })
+    .width(Pixels(size.max(62.0) + 12.0))
+    .height(Auto)
+    .row_between(Pixels(3.0));
+}
+
+/// A small toggle pill (for example Vibrato or Hold) centred under the knobs.
+fn pill<F>(cx: &mut Context, text: &'static str, button: F)
+where
+    F: FnOnce(&mut Context) -> Handle<ParamButton>,
+{
+    HStack::new(cx, |cx| {
+        button(cx).with_label(text).class("pill");
+    })
+    .height(Auto)
+    .child_left(Stretch(1.0))
+    .child_right(Stretch(1.0));
+}
+
+/// An input or output gain strip with a level meter.
+fn io_strip<F, R, P, T>(
+    cx: &mut Context,
+    title: &'static str,
+    gain: F,
+    rms_db: R,
+    peak_db: P,
+    readout: T,
+) where
+    F: 'static + Copy + Fn(&Arc<OgsParams>) -> &FloatParam,
+    R: Lens<Target = f32>,
+    P: Lens<Target = f32>,
+    T: Lens<Target = String>,
+{
+    VStack::new(cx, |cx| {
+        Label::new(cx, title)
+            .class("io-title")
+            .width(Stretch(1.0))
+            .text_align(TextAlign::Center);
+
+        Knob::new(cx, Data::gui.get(cx), Data::params, gain, IO_ACCENT)
+            .width(Pixels(72.0))
+            .height(Pixels(72.0))
+            .left(Stretch(1.0))
+            .right(Stretch(1.0));
+
+        Label::new(
+            cx,
+            ParamWidgetBase::make_lens(Data::params, gain, |p| {
+                p.normalized_value_to_string(p.modulated_normalized_value(), true)
+            }),
+        )
+        .class("io-value")
+        .width(Stretch(1.0))
+        .text_align(TextAlign::Center);
+
+        // Meter with a dB scale.
+        HStack::new(cx, |cx| {
+            LevelMeter::new(cx, rms_db, peak_db)
+                .width(Pixels(26.0))
+                .height(Stretch(1.0));
+            ZStack::new(cx, |cx| {
+                for db in [0, -6, -12, -24, -36, -48] {
+                    let frac = meter_fraction(db as f32);
+                    Label::new(cx, &db.to_string())
+                        .class("scale-label")
+                        .position_type(PositionType::SelfDirected)
+                        .top(Percentage((1.0 - frac) * 100.0 - 1.5))
+                        .left(Pixels(6.0));
+                }
+            })
+            .width(Pixels(26.0))
+            .height(Stretch(1.0));
+        })
+        .col_between(Pixels(2.0))
+        .height(Stretch(1.0))
+        .child_left(Stretch(1.0))
+        .child_right(Stretch(1.0));
+
+        Label::new(cx, readout)
+            .class("io-db")
+            .width(Stretch(1.0))
+            .text_align(TextAlign::Center);
+    })
+    .class("io-strip")
+    .width(Pixels(104.0))
+    .child_space(Pixels(12.0))
+    .row_between(Pixels(8.0));
+}
+
+/// MIDI learn panel, shown in the free slot of the second rack row.
+fn midi_card(cx: &mut Context, lang: i32) {
+    VStack::new(cx, |cx| {
+        Label::new(cx, "MIDI").class("card-title");
+        Label::new(cx, tr(lang, "midi_target")).class("card-sub");
+
+        HStack::new(cx, |cx| {
+            Button::new(
+                cx,
+                |cx| cx.emit(UiMsg::MidiLearnPrev),
+                |cx| Label::new(cx, "‹"),
+            )
+            .class("btn")
+            .class("square");
+            Label::new(cx, Data::target_label)
+                .class("target-text")
+                .width(Stretch(1.0))
+                .text_align(TextAlign::Center)
+                .top(Stretch(1.0))
+                .bottom(Stretch(1.0));
+            Button::new(
+                cx,
+                |cx| cx.emit(UiMsg::MidiLearnNext),
+                |cx| Label::new(cx, "›"),
+            )
+            .class("btn")
+            .class("square");
+        })
+        .class("target-box")
+        .col_between(Pixels(6.0))
+        .child_space(Pixels(8.0));
+
+        HStack::new(cx, |cx| {
+            Button::new(
+                cx,
+                |cx| cx.emit(UiMsg::MidiLearnArm),
+                |cx| Label::new(cx, tr(lang, "learn")),
+            )
+            .class("btn")
+            .class("wide")
+            .toggle_class("armed", Data::learn_armed);
+            Button::new(
+                cx,
+                |cx| cx.emit(UiMsg::MidiLearnCancel),
+                |cx| Label::new(cx, tr(lang, "cancel")),
+            )
+            .class("btn")
+            .class("wide");
+        })
+        .height(Auto)
+        .col_between(Pixels(8.0));
+
+        Label::new(cx, tr(lang, "help"))
+            .class("help-text")
+            .width(Pixels(PEDAL_W - 38.0));
+    })
+    .class("card")
+    .width(Pixels(PEDAL_W))
+    .height(Pixels(PEDAL_H))
+    .child_space(Pixels(18.0))
+    .row_between(Pixels(8.0));
+}
+
+fn footer(cx: &mut Context) {
+    HStack::new(cx, |cx| {
+        Label::new(cx, Data::status)
+            .class("status")
+            .width(Stretch(1.0));
+        Label::new(cx, concat!("v", env!("CARGO_PKG_VERSION"))).class("version");
+    })
+    .height(Pixels(18.0));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ogs_core::board::{BoardSlot, PedalKind};
+
+    fn board_with(kinds: &[PedalKind]) -> Board {
+        Board {
+            slots: kinds.iter().copied().map(BoardSlot::new).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn assert_permutation(order: &[usize; 7]) {
+        let mut sorted = *order;
+        sorted.sort_unstable();
+        assert_eq!(sorted, [0, 1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn order_from_board_full_board_preserves_chain_order() {
+        let kinds = [
+            PedalKind::CabSim,
+            PedalKind::Phase90,
+            PedalKind::GreenOverdrive,
+            PedalKind::AnalogDelay2,
+            PedalKind::AmberDistortion,
+            PedalKind::DigitalDelay3,
+            PedalKind::BlueChorusVibrato,
+        ];
+        let order = order_from_board(&board_with(&kinds));
+        assert_eq!(order, [6, 3, 0, 5, 1, 4, 2]);
+        assert_permutation(&order);
+    }
+
+    #[test]
+    fn order_from_board_partial_board_fills_missing_ascending() {
+        let kinds = [
+            PedalKind::BlueChorusVibrato,
+            PedalKind::CabSim,
+            PedalKind::Phase90,
+        ];
+        let order = order_from_board(&board_with(&kinds));
+        assert_eq!(order, [2, 6, 3, 0, 1, 4, 5]);
+        assert_permutation(&order);
+    }
+
+    #[test]
+    fn order_from_board_duplicates_stay_valid_permutation() {
+        let kinds = [
+            PedalKind::GreenOverdrive,
+            PedalKind::GreenOverdrive,
+            PedalKind::AmberDistortion,
+            PedalKind::CabSim,
+            PedalKind::CabSim,
+        ];
+        let order = order_from_board(&board_with(&kinds));
+        assert_eq!(order, [0, 1, 6, 2, 3, 4, 5]);
+        assert_permutation(&order);
+    }
+
+    #[test]
+    fn order_from_board_empty_board_yields_canonical_order() {
+        let order = order_from_board(&board_with(&[]));
+        assert_eq!(order, [0, 1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn amp_to_db_handles_non_finite_input() {
+        assert_eq!(amp_to_db(0.0), -120.0);
+        assert_eq!(amp_to_db(-1.0), -120.0);
+        assert_eq!(amp_to_db(f32::NAN), -120.0);
+        assert_eq!(amp_to_db(f32::INFINITY), READOUT_MAX_DB);
+        assert!((amp_to_db(1.0)).abs() < 1e-4);
+        assert_eq!(amp_to_db(1.0e9), READOUT_MAX_DB);
+        // Overs above the meter ceiling are still reported.
+        assert!((amp_to_db(2.0) - 6.0206).abs() < 1e-3);
+    }
+
+    #[test]
+    fn fall_has_instant_attack_and_bounded_release() {
+        assert_eq!(fall(-40.0, -10.0, 1.4), -10.0);
+        assert!((fall(-10.0, -40.0, 1.4) - -11.4).abs() < 1e-5);
+        assert_eq!(fall(-59.5, -120.0, 1.4), METER_MIN_DB);
+    }
+
+    #[test]
+    fn peak_hold_holds_then_falls() {
+        let mut hold = PeakHold::default();
+        assert_eq!(hold.update(-6.0), -6.0);
+        for _ in 0..PEAK_HOLD_FRAMES {
+            assert_eq!(hold.update(-60.0), -6.0);
+        }
+        let released = hold.update(-60.0);
+        assert!((METER_MIN_DB..-6.0).contains(&released));
+        assert!(hold.max_db() <= -6.0);
+    }
+
+    #[test]
+    fn db_text_formats_silence_and_levels() {
+        assert_eq!(db_text(f32::NEG_INFINITY), "-inf dB");
+        assert_eq!(db_text(-120.0), "-inf dB");
+        assert_eq!(db_text(-6.04), "-6.0 dB");
+        assert_eq!(db_text(1.25), "+1.2 dB");
+    }
+
+    #[test]
+    fn learn_finished_only_on_armed_to_idle() {
+        assert!(learn_finished(true, false));
+        assert!(!learn_finished(true, true));
+        assert!(!learn_finished(false, false));
+        assert!(!learn_finished(false, true));
+    }
+
+    #[test]
+    fn on_param_maps_each_pedal_to_its_own_switch() {
+        let p = OgsParams::default();
+        let names = [
+            "Green Overdrive On",
+            "Amber Distortion On",
+            "Blue Chorus On",
+            "90 Phase On",
+            "Digital Delay 3 On",
+            "Analog Delay 2 On",
+            "Cab Sim On",
+        ];
+        for (idx, expected) in names.iter().enumerate() {
+            assert_eq!(on_param(&p, idx).name(), *expected);
+        }
+        // Out-of-range indices fall back to the last pedal instead of panicking.
+        assert_eq!(on_param(&p, 99).name(), "Cab Sim On");
+    }
+
+    #[test]
+    fn learn_label_prefixes_pedal_targets_and_localizes() {
+        let targets = learn_targets();
+        let input = targets.iter().find(|t| t.prefix.is_empty()).unwrap();
+        assert_eq!(learn_label(0, input), "Input Gain");
+        assert_eq!(learn_label(1, input), "Ganho de Entrada");
+        let drive = targets
+            .iter()
+            .find(|t| t.prefix == "OD" && t.label_key == "drive")
+            .unwrap();
+        assert_eq!(learn_label(0, drive), "OD Drive");
+        let tone = targets
+            .iter()
+            .find(|t| t.prefix == "OD" && t.label_key == "tone")
+            .unwrap();
+        assert_eq!(learn_label(2, tone), "OD Tono");
+    }
+
+    #[test]
+    fn name_mode_param_round_trips() {
+        assert_eq!(name_mode_from_param(0), NameMode::Generic);
+        assert_eq!(name_mode_from_param(1), NameMode::Inspired);
+        assert_eq!(name_mode_from_param(2), NameMode::Both);
+        assert_eq!(name_mode_from_param(-1), NameMode::Both);
+        assert_eq!(name_mode_from_param(99), NameMode::Both);
+    }
+
+    #[test]
+    fn board_from_params_maps_delays_to_canonical_slots() {
+        let p = OgsParams::default();
+        let board = board_from_params(&p);
+
+        // Canonical slot 4 is Digital Delay 3.
+        let digital = board
+            .slot(PedalKind::DigitalDelay3)
+            .expect("digital delay slot");
+        assert_eq!(digital.get("time"), Some(p.dd_time.value()));
+        assert_eq!(digital.get("feedback"), Some(p.dd_feedback.value()));
+        assert_eq!(digital.get("level"), Some(p.dd_level.value()));
+        assert_eq!(
+            digital.get("hold"),
+            Some(if p.dd_hold.value() { 1.0 } else { 0.0 })
+        );
+        assert_eq!(digital.get("repeat_rate"), None);
+
+        // Canonical slot 5 is Analog Delay 2.
+        let analog = board
+            .slot(PedalKind::AnalogDelay2)
+            .expect("analog delay slot");
+        assert_eq!(analog.get("repeat_rate"), Some(p.ad_rate.value()));
+        assert_eq!(analog.get("echo"), Some(p.ad_echo.value()));
+        assert_eq!(analog.get("intensity"), Some(p.ad_intensity.value()));
+        assert_eq!(analog.get("time"), None);
+    }
+}
