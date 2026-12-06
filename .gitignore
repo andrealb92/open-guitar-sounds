@@ -1,0 +1,21 @@
+/target
+**/target/
+.DS_Store
+*.log
+
+# Local audio renders
+/renders/
+/tmp/
+
+# Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+/.audit/
+
+# Private reference material, never commit
+**/originals/
+/research-private/
+*.private.*

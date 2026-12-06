@@ -1,0 +1,74 @@
+# cargo-deny configuration. Run locally with `cargo deny check`.
+
+[graph]
+targets = [
+  "x86_64-unknown-linux-gnu",
+  "x86_64-pc-windows-msvc",
+  "aarch64-apple-darwin",
+  "x86_64-apple-darwin",
+]
+
+[advisories]
+version = 2
+# Both advisories are in transitive dependencies pinned by nih-plug and cannot be fixed here
+# without patching upstream. Revisit when the nih-plug `rev` is bumped.
+ignore = [
+  # xcb 0.9.0 (X11 bindings used by the baseview windowing stack): soundness issues.
+  "RUSTSEC-2021-0019",
+  # rtrb 0.2.3 (ring buffer used by nih-plug): double free if an element's Drop panics.
+  "RUSTSEC-2026-0274",
+]
+
+[licenses]
+version = 2
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "BSD-1-Clause",
+  "BSD-3-Clause",
+  "BSL-1.0",
+  "ISC",
+  "MPL-2.0",
+  "Unicode-3.0",
+  "Zlib",
+]
+confidence-threshold = 0.8
+
+# vst3-sys (VST3 bindings pulled in by nih-plug) declares "GPLv3", which is not a valid SPDX
+# identifier, so it is clarified here. It is the only copyleft-GPL crate in the graph. It is a normal
+# dependency of nih_plug, so it is linked into every binary (standalone, CLAP and VST3), not only
+# the VST3 target. The source stays MIT, but distributed binaries are GPL-3.0, as documented in the
+# README License section.
+[[licenses.clarify]]
+crate = "vst3-sys"
+expression = "GPL-3.0-only"
+license-files = []
+
+[[licenses.exceptions]]
+crate = "vst3-sys"
+allow = ["GPL-3.0-only"]
+
+[bans]
+# Upstream (nih-plug and its vizia/baseview stack) pulls in many duplicate versions, e.g. two
+# `baseview` revisions, `bitflags` 1.x and 2.x, several `windows*` generations, `syn` and `rand`.
+# They cannot be unified from this workspace, so they are reported as warnings, not errors.
+multiple-versions = "warn"
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# Git sources are pinned by `rev` (or by the lock file) and come from the nih-plug dependency tree.
+allow-git = [
+  "https://github.com/robbert-vdh/nih-plug",
+  "https://github.com/robbert-vdh/nih_plug_assets",
+  "https://github.com/robbert-vdh/vizia",
+  "https://github.com/robbert-vdh/vst3-sys",
+  "https://github.com/robbert-vdh/rust-assert-no-alloc",
+  "https://github.com/RustAudio/baseview",
+  "https://github.com/micahrj/clap-sys",
+  "https://github.com/pop-os/cosmic-text",
+  # Build tooling only: dependency of nih_plug_xtask (the bundler), not linked into the plugin or app.
+  "https://github.com/nicokoch/reflink",
+]

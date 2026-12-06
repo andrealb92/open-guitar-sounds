@@ -1,0 +1,23 @@
+#!/bin/sh
+# Optional local pre-push check that mirrors the CI workflow (fmt, clippy, test).
+# Enable it with ./tools/install-hooks.sh. Bypass it once with: git push --no-verify
+
+set -eu
+
+root=$(git rev-parse --show-toplevel)
+cd "$root"
+
+run() {
+    echo "pre-push: $*"
+    if ! "$@"; then
+        echo "pre-push: FAILED: $*" >&2
+        echo "pre-push: fix the problem, or bypass with 'git push --no-verify'." >&2
+        exit 1
+    fi
+}
+
+run cargo fmt --all -- --check
+run cargo clippy --workspace --all-targets -- -D warnings
+run cargo test --workspace
+
+echo "pre-push: all checks passed."

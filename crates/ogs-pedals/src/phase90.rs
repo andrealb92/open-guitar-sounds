@@ -1,0 +1,133 @@
+use ogs_core::pedal::{ControlKind, Pedal, PedalCategory, PedalControl, PedalMeta};
+use ogs_dsp::lfo::{Lfo, LfoShape};
+use ogs_dsp::util::{clamp, DcBlock, OnePoleLp};
+use std::f32::consts::PI;
+
+static CONTROLS: &[PedalControl] = &[PedalControl {
+    id: "speed",
+    label: "Speed",
+    kind: ControlKind::Knob {
+        min: 0,
+        max: 1000,
+        default: 350,
+    },
+}];
+
+static META: PedalMeta = PedalMeta {
+    id: "phase-90",
+    display_name_generic: "90 Phase",
+    inspired_by: "MXR Phase 90",
+    brand_inspired: "MXR",
+    category: PedalCategory::Modulation,
+    controls: CONTROLS,
+    short_description: "4-stage phaser with lush sweeping modulation.",
+};
+
+#[derive(Debug, Clone, Default)]
+struct AllPass1 {
+    a: f32,
+    z1: f32,
+}
+impl AllPass1 {
+    #[inline]
+    fn set_freq(&mut self, sr: f32, freq: f32) {
+        let f = freq.clamp(20.0, sr * 0.45);
+        let t = (PI * f / sr).tan();
+        self.a = (1.0 - t) / (1.0 + t);
+    }
+    #[inline]
+    fn process(&mut self, x: f32) -> f32 {
+        let y = self.a * x + self.z1;
+        self.z1 = x - self.a * y;
+        y
+    }
+    fn reset(&mut self) {
+        self.z1 = 0.0;
+    }
+}
+
+pub struct Phase90 {
+    sr: f32,
+    speed: f32,
+    stages: [AllPass1; 4],
+    lfo: Lfo,
+    fb: f32,
+    feedback: f32,
+    dc: DcBlock,
+    wet_lp: OnePoleLp,
+}
+
+impl Default for Phase90 {
+    fn default() -> Self {
+        let mut lfo = Lfo::new();
+        lfo.shape = LfoShape::Sine;
+        Self {
+            sr: 48000.0,
+            speed: 0.35,
+            stages: Default::default(),
+            lfo,
+            fb: 0.0,
+            feedback: 0.0, // classic phase 90 has no feedback knob; keep subtle
+            dc: DcBlock::new(),
+            wet_lp: OnePoleLp::new(),
+        }
+    }
+}
+
+impl Pedal for Phase90 {
+    fn meta(&self) -> &'static PedalMeta {
+        &META
+    }
+    fn prepare(&mut self, sample_rate: f32, _max_block: usize) {
+        self.sr = sample_rate;
+        self.lfo.prepare(sample_rate);
+        self.lfo.set_freq(0.2 + self.speed * 6.0);
+        self.dc.set_sample_rate(sample_rate);
+        self.wet_lp.set_cutoff(sample_rate, 12000.0);
+    }
+    fn reset(&mut self) {
+        for s in &mut self.stages {
+            s.reset();
+        }
+        self.lfo.reset();
+        self.fb = 0.0;
+        self.dc.reset();
+        self.wet_lp.reset();
+    }
+    fn process(&mut self, buffer: &mut [f32]) {
+        let sr = self.sr;
+        let min_f = 200.0f32;
+        let max_f = 1800.0f32;
+        for s in buffer.iter_mut() {
+            let l = self.lfo.next_unipolar(); // 0..1
+                                              // map LFO to frequency sweep (log-ish)
+            let sweep = min_f * (max_f / min_f).powf(l);
+            // modulate 4 all-pass stages
+            for st in &mut self.stages {
+                st.set_freq(sr, sweep);
+            }
+            let mut x = *s + self.fb * self.feedback;
+            for st in &mut self.stages {
+                x = st.process(x);
+            }
+            self.fb = x.clamp(-2.0, 2.0);
+            let wet = self.wet_lp.process(x);
+            // Phase 90 mixes dry + phase-shifted equally
+            let out = (*s + wet) * 0.5;
+            *s = self.dc.process(out);
+        }
+    }
+    fn set_param(&mut self, id: &str, value: f32) {
+        let v = clamp(value, 0.0, 1.0);
+        if id == "speed" {
+            self.speed = v;
+            self.lfo.set_freq(0.1 + v * 8.0);
+        }
+    }
+    fn get_param(&self, id: &str) -> f32 {
+        match id {
+            "speed" => self.speed,
+            _ => 0.0,
+        }
+    }
+}
