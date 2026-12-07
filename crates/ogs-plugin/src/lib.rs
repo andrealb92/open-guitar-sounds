@@ -2,6 +2,7 @@
 pub mod editor;
 pub mod i18n;
 pub mod params;
+pub mod test_signal;
 mod ui;
 
 use nih_plug::prelude::*;
@@ -12,6 +13,7 @@ use ogs_pedals::factory::make_default_board;
 use ogs_pedals::{analog_delay2 as analog_delay, digital_delay3 as digital_delay};
 use params::OgsParams;
 use std::sync::Arc;
+use test_signal::{Source, TestSignal, WavClip};
 
 use ogs_core::midi::{MidiMap, MidiTarget};
 use parking_lot::Mutex;
@@ -265,10 +267,28 @@ pub struct SharedState {
     /// the audio thread re-applies every parameter even when the values did not
     /// change (for example a preset that only reorders the chain).
     pub force_param_sync: AtomicBool,
+    /// Test signal transport, written by the editor and read by the audio
+    /// thread. Not saved with the plugin state: a reopened session always
+    /// starts with the live input.
+    pub test_playing: AtomicBool,
+    /// Selected test source, encoded by [`Source::index`].
+    pub test_source: AtomicU32,
+    /// Editor to audio thread: a newly decoded WAV clip.
+    pub clip_tx: crossbeam_channel::Sender<Box<WavClip>>,
+    pub clip_rx: crossbeam_channel::Receiver<Box<WavClip>>,
+    /// Audio thread to editor: the clip that was replaced, so it is freed on
+    /// the editor thread and never on the audio thread.
+    pub old_clip_tx: crossbeam_channel::Sender<Box<WavClip>>,
+    pub old_clip_rx: crossbeam_channel::Receiver<Box<WavClip>>,
+    /// Name of the clip sent to the audio thread. Editor only, so the label
+    /// survives closing and reopening the editor.
+    pub clip_name: Mutex<Option<String>>,
 }
 
 impl Default for SharedState {
     fn default() -> Self {
+        let (clip_tx, clip_rx) = crossbeam_channel::bounded(1);
+        let (old_clip_tx, old_clip_rx) = crossbeam_channel::bounded(1);
         Self {
             input_peak: Meter::new(),
             output_peak: Meter::new(),
@@ -281,6 +301,13 @@ impl Default for SharedState {
             save_lock: Mutex::new(()),
             last_loaded_preset: Mutex::new(None),
             force_param_sync: AtomicBool::new(false),
+            test_playing: AtomicBool::new(false),
+            test_source: AtomicU32::new(0),
+            clip_tx,
+            clip_rx,
+            old_clip_tx,
+            old_clip_rx,
+            clip_name: Mutex::new(None),
         }
     }
 }
@@ -386,6 +413,8 @@ pub struct OpenGuitarSounds {
     /// Preallocated mono scratch buffer used to process the board one block at a
     /// time. Sized in `initialize`; never resized on the audio thread.
     scratch: Vec<f32>,
+    /// Built-in test signal; replaces the input while the editor has it on.
+    test_signal: TestSignal,
 }
 
 impl Default for OpenGuitarSounds {
@@ -409,6 +438,7 @@ impl Default for OpenGuitarSounds {
             preset_generation: Arc::new(AtomicU64::new(0)),
             applied_generation: 0,
             scratch: Vec::new(),
+            test_signal: TestSignal::new(),
         }
     }
 }
@@ -430,6 +460,29 @@ impl Drop for OpenGuitarSounds {
 }
 
 impl OpenGuitarSounds {
+    /// Applies the editor's test signal state and takes a newly loaded clip.
+    ///
+    /// Real-time safe: atomics and non-blocking channel calls only. A new clip
+    /// is taken only while the return channel has room, so the replaced clip
+    /// can always be handed back to the editor instead of being freed here.
+    fn sync_test_signal(&mut self) {
+        let shared = &self.shared;
+        if !shared.old_clip_tx.is_full() {
+            if let Ok(clip) = shared.clip_rx.try_recv() {
+                if let Some(old) = self.test_signal.swap_clip(clip) {
+                    if let Err(err) = shared.old_clip_tx.try_send(old) {
+                        // Unreachable with a single producer that checked
+                        // for room, but leaking beats freeing on this thread.
+                        std::mem::forget(err.into_inner());
+                    }
+                }
+            }
+        }
+        let playing = shared.test_playing.load(Ordering::Relaxed);
+        let source = Source::from_index(shared.test_source.load(Ordering::Relaxed));
+        self.test_signal.set_state(playing, source);
+    }
+
     fn sync_params(&mut self) {
         // A UI preset load writes the host parameters and then requests a full
         // re-apply, even when the new values equal the cached ones (for example
@@ -684,11 +737,15 @@ fn scratch_size(max_block: usize) -> usize {
 /// when `initialize` did not run (for example a host that skips it); in that
 /// case the input and the meters are left untouched, and nothing is allocated
 /// on the audio thread.
+///
+/// While `test` is playing, its signal replaces the mixed-down input before the
+/// input meter, so the meters and the board both see the test signal.
 fn process_channels(
     board: &mut BoardRuntime,
     scratch: &mut [f32],
     channels: &mut [&mut [f32]],
     meters: &mut MeterState,
+    mut test: Option<&mut TestSignal>,
 ) {
     if scratch.is_empty() || channels.is_empty() {
         return;
@@ -701,6 +758,9 @@ fn process_channels(
         {
             let mono = &mut scratch[..len];
             mix_channels_into(channels, start, mono);
+            if let Some(test) = test.as_deref_mut() {
+                test.render(mono);
+            }
             for &sample in mono.iter() {
                 meters.input_peak = meters.input_peak.max(sample.abs());
                 meters.input_rms_acc += sample * sample;
@@ -1055,6 +1115,7 @@ impl Plugin for OpenGuitarSounds {
         self.scratch = scratch;
         self.sample_rate = config.sample_rate;
         self.board.prepare(config.sample_rate, scratch_len);
+        self.test_signal.prepare(config.sample_rate);
         self.shared.load_midi_map_from_disk();
         self.sync_params();
 
@@ -1093,6 +1154,7 @@ impl Plugin for OpenGuitarSounds {
 
     fn reset(&mut self) {
         self.board.reset();
+        self.test_signal.reset();
         self.in_peak = 0.0;
         self.out_peak = 0.0;
         self.in_rms_acc = 0.0;
@@ -1182,6 +1244,8 @@ impl Plugin for OpenGuitarSounds {
             }
         }
 
+        self.sync_test_signal();
+
         let frames = buffer.samples();
         // A host without a usable scratch buffer or without channels processes
         // nothing; leave the peaks, accumulators and published meters untouched.
@@ -1198,6 +1262,7 @@ impl Plugin for OpenGuitarSounds {
                 &mut self.scratch,
                 buffer.as_slice(),
                 &mut meters,
+                Some(&mut self.test_signal),
             );
             // Peaks fall to 1/e in `PEAK_RELEASE_SECONDS`, independent of the
             // host block size. The peak measured in this block wins over the
@@ -1220,7 +1285,13 @@ impl Plugin for OpenGuitarSounds {
             self.shared.input_peak.store(self.in_peak);
             self.shared.output_peak.store(self.out_peak);
         }
-        delay_process_status(&self.board, self.sample_rate)
+        if self.test_signal.is_playing() {
+            // The live input may be silent, so the host must keep calling
+            // `process` for the test signal to play.
+            ProcessStatus::KeepAlive
+        } else {
+            delay_process_status(&self.board, self.sample_rate)
+        }
     }
 }
 
@@ -1525,7 +1596,7 @@ mod tests {
         channels: &mut [&mut [f32]],
     ) -> MeterState {
         let mut meters = MeterState::default();
-        process_channels(board, scratch, channels, &mut meters);
+        process_channels(board, scratch, channels, &mut meters, None);
         meters
     }
 
@@ -1684,7 +1755,13 @@ mod tests {
 
         let mut meters = MeterState::default();
         let mut no_channels: Vec<&mut [f32]> = Vec::new();
-        process_channels(&mut board, &mut scratch, &mut no_channels, &mut meters);
+        process_channels(
+            &mut board,
+            &mut scratch,
+            &mut no_channels,
+            &mut meters,
+            None,
+        );
         assert_eq!(meters.rms_count, 0);
         assert_eq!(meters.input_peak, 0.0);
         assert_eq!(meters.output_peak, 0.0);
@@ -1696,6 +1773,7 @@ mod tests {
             &mut scratch,
             &mut one_empty_channel,
             &mut meters,
+            None,
         );
         assert_eq!(meters.rms_count, 0);
         assert_eq!(meters.input_peak, 0.0);
@@ -1921,6 +1999,57 @@ mod tests {
 
         plugin.params = delay_params(false, 0.5);
         assert_eq!(process_status(&mut plugin), ProcessStatus::Normal);
+    }
+
+    #[test]
+    fn test_signal_replaces_the_input_and_keeps_the_host_processing() {
+        let mut plugin = OpenGuitarSounds::default();
+        // Silent input, nothing playing: the input meter stays at zero.
+        process_status(&mut plugin);
+        assert_eq!(plugin.shared.input_peak.load(), 0.0);
+
+        plugin.shared.test_playing.store(true, Ordering::Relaxed);
+        for _ in 0..20 {
+            assert_eq!(process_status(&mut plugin), ProcessStatus::KeepAlive);
+        }
+        assert!(plugin.shared.input_peak.load() > 0.01);
+        assert!(plugin.shared.output_peak.load() > 0.0);
+
+        plugin.shared.test_playing.store(false, Ordering::Relaxed);
+        assert_ne!(process_status(&mut plugin), ProcessStatus::KeepAlive);
+    }
+
+    fn clip(name: &str) -> Box<WavClip> {
+        Box::new(WavClip {
+            name: name.to_string(),
+            samples: vec![0.1; 16],
+            sample_rate: 48_000.0,
+            truncated: false,
+        })
+    }
+
+    #[test]
+    fn replaced_clips_go_back_to_the_editor() {
+        let mut plugin = OpenGuitarSounds::default();
+        plugin.shared.clip_tx.try_send(clip("a")).unwrap();
+        process_status(&mut plugin);
+        assert!(plugin.test_signal.has_clip());
+        assert!(plugin.shared.old_clip_rx.try_recv().is_err());
+
+        plugin.shared.clip_tx.try_send(clip("b")).unwrap();
+        process_status(&mut plugin);
+        assert_eq!(plugin.shared.old_clip_rx.try_recv().unwrap().name, "a");
+
+        // With the return channel full, a new clip waits instead of forcing
+        // the audio thread to free the old one.
+        plugin.shared.old_clip_tx.try_send(clip("full")).unwrap();
+        plugin.shared.clip_tx.try_send(clip("c")).unwrap();
+        process_status(&mut plugin);
+        assert!(plugin.shared.clip_rx.is_full());
+        assert_eq!(plugin.shared.old_clip_rx.try_recv().unwrap().name, "full");
+        process_status(&mut plugin);
+        assert_eq!(plugin.shared.old_clip_rx.try_recv().unwrap().name, "b");
+        assert_eq!(plugin.test_signal.take_clip().unwrap().name, "c");
     }
 
     #[test]

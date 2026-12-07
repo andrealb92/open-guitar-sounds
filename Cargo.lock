@@ -2939,6 +2939,7 @@ dependencies = [
 name = "ogs-plugin"
 version = "0.1.0"
 dependencies = [
+ "assert_no_alloc",
  "crossbeam-channel",
  "hound",
  "nih_plug",

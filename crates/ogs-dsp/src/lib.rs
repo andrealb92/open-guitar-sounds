@@ -3,6 +3,7 @@ pub mod compander;
 pub mod delay_line;
 pub mod lfo;
 pub mod oversample;
+pub mod pluck;
 pub mod smoother;
 pub mod util;
 pub mod waveshaper;

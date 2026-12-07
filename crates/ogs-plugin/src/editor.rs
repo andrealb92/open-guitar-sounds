@@ -3,11 +3,13 @@ use nih_plug_vizia::vizia::prelude::*;
 use nih_plug_vizia::widgets::param_base::ParamWidgetBase;
 use nih_plug_vizia::widgets::*;
 use nih_plug_vizia::{assets, create_vizia_editor, ViziaState, ViziaTheming};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::i18n::{tr, Lang};
 use crate::params::OgsParams;
+use crate::test_signal::{decode_wav, Source, PATTERNS};
 use crate::ui;
 use crate::ui::theme::{CAB_DESCRIPTION, IO_ACCENT, PEDALS};
 use crate::ui::widgets::{
@@ -42,6 +44,10 @@ pub struct Data {
     target_label: String,
     /// Last language value seen by the Tick handler.
     last_lang: i32,
+    /// Mirrors `SharedState::test_playing`, for the play button.
+    test_playing: bool,
+    /// Localized name of the selected test source.
+    test_label: String,
 }
 
 #[derive(Clone, Debug)]
@@ -148,6 +154,10 @@ pub enum UiMsg {
     MidiLearnCancel,
     SetLanguage(i32),
     SetNameMode(i32),
+    TestTogglePlay,
+    TestPrev,
+    TestNext,
+    TestLoadWav,
 }
 
 impl Model for Data {
@@ -158,6 +168,7 @@ impl Model for Data {
                 if lang != self.last_lang {
                     self.last_lang = lang;
                     self.refresh_target_label(lang);
+                    self.refresh_test_label(lang);
                     self.status =
                         tr(lang, "language_changed").replace("{lang}", Lang::from_i32(lang).name());
                 }
@@ -171,6 +182,11 @@ impl Model for Data {
                     }
                     self.learn_armed = armed;
                 }
+                // Free clips replaced by the audio thread here, never there.
+                while let Ok(old) = self.shared.old_clip_rx.try_recv() {
+                    drop(old);
+                }
+                self.test_playing = self.shared.test_playing.load(Ordering::Relaxed);
                 // Persist the MIDI map only when it changed (learn, preset load
                 // or Program Change); the plugin also saves it on unload.
                 self.shared.save_midi_map_if_dirty();
@@ -299,6 +315,7 @@ impl Model for Data {
                 setter.end_set_parameter(&self.params.language);
                 self.last_lang = next;
                 self.refresh_target_label(next);
+                self.refresh_test_label(next);
                 self.status =
                     tr(next, "language_changed").replace("{lang}", Lang::from_i32(next).name());
             }
@@ -307,6 +324,55 @@ impl Model for Data {
                 setter.begin_set_parameter(&self.params.name_mode);
                 setter.set_parameter(&self.params.name_mode, (*mode).clamp(0, 2));
                 setter.end_set_parameter(&self.params.name_mode);
+            }
+            UiMsg::TestTogglePlay => {
+                let lang = self.params.language.value();
+                let playing = !self.shared.test_playing.load(Ordering::Relaxed);
+                self.shared.test_playing.store(playing, Ordering::Relaxed);
+                self.test_playing = playing;
+                self.status = if playing {
+                    tr(lang, "test_playing").replace("{name}", &self.test_label)
+                } else {
+                    tr(lang, "test_stopped").to_string()
+                };
+            }
+            UiMsg::TestPrev => self.step_test_source(-1),
+            UiMsg::TestNext => self.step_test_source(1),
+            UiMsg::TestLoadWav => {
+                let lang = self.params.language.value();
+                let Some(path) = rfd::FileDialog::new()
+                    .add_filter("WAV", &["wav", "WAV"])
+                    .pick_file()
+                else {
+                    return;
+                };
+                match decode_wav(&path) {
+                    Ok(clip) => {
+                        let key = if clip.truncated {
+                            "wav_truncated"
+                        } else {
+                            "wav_loaded"
+                        };
+                        let status = tr(lang, key)
+                            .replace("{name}", &clip.name)
+                            .replace("{seconds}", &format!("{:.0}", clip.seconds()));
+                        let name = clip.name.clone();
+                        // Only the editor sends clips: dropping one that the
+                        // audio thread has not taken yet leaves room for this one.
+                        drop(self.shared.clip_rx.try_recv());
+                        if self.shared.clip_tx.try_send(Box::new(clip)).is_ok() {
+                            *self.shared.clip_name.lock() = Some(name);
+                            self.shared
+                                .test_source
+                                .store(Source::Clip.index(), Ordering::Relaxed);
+                            self.shared.test_playing.store(true, Ordering::Relaxed);
+                            self.test_playing = true;
+                            self.refresh_test_label(lang);
+                            self.status = status;
+                        }
+                    }
+                    Err(e) => self.status = tr(lang, "wav_error").replace("{error}", &e),
+                }
             }
         });
     }
@@ -323,6 +389,55 @@ impl Data {
         self.target_label = name.clone();
         self.status = format!("{}: {name}", tr(lang, "midi_target"));
     }
+
+    /// Recomputes the localized name of the selected test source.
+    fn refresh_test_label(&mut self, lang: i32) {
+        let source = Source::from_index(self.shared.test_source.load(Ordering::Relaxed));
+        let clip_name = self.shared.clip_name.lock().clone();
+        self.test_label = test_source_label(lang, source, clip_name.as_deref());
+    }
+
+    /// Selects the previous (`-1`) or next (`1`) test source, wrapping around.
+    /// The loaded WAV clip, when there is one, comes after the patterns.
+    fn step_test_source(&mut self, dir: i32) {
+        let lang = self.params.language.value();
+        let has_clip = self.shared.clip_name.lock().is_some();
+        let current = self.shared.test_source.load(Ordering::Relaxed);
+        let next = next_test_source(current, dir, has_clip);
+        self.shared.test_source.store(next, Ordering::Relaxed);
+        self.refresh_test_label(lang);
+        if self.test_playing {
+            self.status = tr(lang, "test_playing").replace("{name}", &self.test_label);
+        }
+    }
+}
+
+/// Longest WAV file name shown in the test source label, in characters.
+const MAX_CLIP_LABEL_CHARS: usize = 18;
+
+fn test_source_label(lang: i32, source: Source, clip_name: Option<&str>) -> String {
+    match (source, clip_name) {
+        (Source::Pattern(i), _) => tr(lang, PATTERNS[i.min(PATTERNS.len() - 1)]).to_string(),
+        (Source::Clip, Some(name)) => {
+            let short: String = if name.chars().count() > MAX_CLIP_LABEL_CHARS {
+                let head: String = name.chars().take(MAX_CLIP_LABEL_CHARS - 1).collect();
+                format!("{head}…")
+            } else {
+                name.to_string()
+            };
+            tr(lang, "pattern_wav_file").replace("{name}", &short)
+        }
+        // The clip source with no clip only happens if state was lost; show
+        // the first pattern name rather than an empty label.
+        (Source::Clip, None) => tr(lang, PATTERNS[0]).to_string(),
+    }
+}
+
+/// Index of the test source `dir` steps away from `current`, wrapping around.
+fn next_test_source(current: u32, dir: i32, has_clip: bool) -> u32 {
+    let count = PATTERNS.len() as i64 + i64::from(has_clip);
+    let current = i64::from(current.min(count as u32 - 1));
+    (current + i64::from(dir.signum())).rem_euclid(count) as u32
 }
 
 /// True when a MIDI learn that was armed has just been completed by a CC.
@@ -761,6 +876,12 @@ pub fn create(
             learn_armed: false,
             target_label: initial_target,
             last_lang: lang,
+            test_playing: shared.test_playing.load(Ordering::Relaxed),
+            test_label: test_source_label(
+                lang,
+                Source::from_index(shared.test_source.load(Ordering::Relaxed)),
+                shared.clip_name.lock().as_deref(),
+            ),
         }
         .build(cx);
 
@@ -926,9 +1047,15 @@ fn header(cx: &mut Context, lang: i32) {
 /// A compact strip that shows the signal flow and lets the user bypass each pedal.
 fn chain_strip(cx: &mut Context, lang: i32) {
     HStack::new(cx, |cx| {
+        test_transport(cx, lang);
+        Element::new(cx)
+            .class("chain-divider")
+            .left(Pixels(14.0))
+            .top(Stretch(1.0))
+            .bottom(Stretch(1.0));
         Label::new(cx, tr(lang, "input_short"))
             .class("chain-end")
-            .left(Pixels(18.0))
+            .left(Pixels(14.0))
             .right(Pixels(12.0))
             .top(Stretch(1.0))
             .bottom(Stretch(1.0));
@@ -965,6 +1092,59 @@ fn chain_strip(cx: &mut Context, lang: i32) {
             .bottom(Stretch(1.0));
     })
     .class("chain-strip");
+}
+
+/// Test signal transport: play/stop, source picker and WAV loader. While it
+/// plays, the test signal replaces the live input at the start of the chain.
+fn test_transport(cx: &mut Context, lang: i32) {
+    HStack::new(cx, |cx| {
+        Label::new(cx, tr(lang, "test_short"))
+            .class("chain-end")
+            .top(Stretch(1.0))
+            .bottom(Stretch(1.0));
+        Button::new(
+            cx,
+            |cx| cx.emit(UiMsg::TestTogglePlay),
+            move |cx| {
+                Label::new(
+                    cx,
+                    Data::test_playing.map(move |on| tr(lang, if *on { "stop" } else { "play" })),
+                )
+            },
+        )
+        .class("btn")
+        .class("test-play")
+        .toggle_class("armed", Data::test_playing)
+        .top(Stretch(1.0))
+        .bottom(Stretch(1.0));
+        Button::new(cx, |cx| cx.emit(UiMsg::TestPrev), |cx| Label::new(cx, "‹"))
+            .class("btn")
+            .class("square")
+            .top(Stretch(1.0))
+            .bottom(Stretch(1.0));
+        Label::new(cx, Data::test_label)
+            .class("test-source")
+            .toggle_class("playing", Data::test_playing)
+            .text_align(TextAlign::Center)
+            .top(Stretch(1.0))
+            .bottom(Stretch(1.0));
+        Button::new(cx, |cx| cx.emit(UiMsg::TestNext), |cx| Label::new(cx, "›"))
+            .class("btn")
+            .class("square")
+            .top(Stretch(1.0))
+            .bottom(Stretch(1.0));
+        Button::new(
+            cx,
+            |cx| cx.emit(UiMsg::TestLoadWav),
+            |cx| Label::new(cx, tr(lang, "load_wav")),
+        )
+        .class("btn")
+        .top(Stretch(1.0))
+        .bottom(Stretch(1.0));
+    })
+    .left(Pixels(14.0))
+    .col_between(Pixels(6.0))
+    .width(Auto);
 }
 
 /// The pedal rack: seven pedals in signal-chain order plus the MIDI panel.
@@ -1530,6 +1710,41 @@ mod tests {
             .find(|t| t.prefix == "OD" && t.label_key == "tone")
             .unwrap();
         assert_eq!(learn_label(2, tone), "OD Tono");
+    }
+
+    #[test]
+    fn test_source_steps_wrap_and_include_the_clip_only_when_loaded() {
+        let last = PATTERNS.len() as u32 - 1;
+        let clip = Source::Clip.index();
+        assert_eq!(next_test_source(0, 1, false), 1);
+        assert_eq!(next_test_source(0, -1, false), last);
+        assert_eq!(next_test_source(last, 1, false), 0);
+        assert_eq!(next_test_source(last, 1, true), clip);
+        assert_eq!(next_test_source(clip, 1, true), 0);
+        assert_eq!(next_test_source(0, -1, true), clip);
+        // A stale clip selection without a clip falls back into the patterns.
+        assert_eq!(next_test_source(clip, 1, false), 0);
+        assert_eq!(next_test_source(u32::MAX, -1, false), last - 1);
+    }
+
+    #[test]
+    fn test_source_label_localizes_and_shortens() {
+        assert_eq!(
+            test_source_label(0, Source::Pattern(0), None),
+            "Clean chords"
+        );
+        assert_eq!(
+            test_source_label(1, Source::Pattern(0), None),
+            "Acordes limpos"
+        );
+        assert_eq!(
+            test_source_label(2, Source::Clip, Some("di.wav")),
+            "Archivo: di.wav"
+        );
+        let long = test_source_label(0, Source::Clip, Some("a-very-long-di-recording-name.wav"));
+        assert!(long.ends_with('…'));
+        assert_eq!(long.chars().count(), "File: ".len() + MAX_CLIP_LABEL_CHARS);
+        assert_eq!(test_source_label(0, Source::Clip, None), "Clean chords");
     }
 
     #[test]
