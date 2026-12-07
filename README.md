@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo/ogs-logo-horizontal.svg" alt="Open Guitar Sounds" width="520">
+</p>
+
 # Open Guitar Sounds
 
 Open-source virtual guitar pedalboard written in Rust with [nih-plug](https://github.com/robbert-vdh/nih-plug).

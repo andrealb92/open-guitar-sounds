@@ -832,7 +832,7 @@ pub fn create(
 fn header(cx: &mut Context, lang: i32) {
     HStack::new(cx, |cx| {
         Logo::new(cx)
-            .width(Pixels(34.0))
+            .width(Pixels(38.0))
             .height(Pixels(38.0))
             .top(Stretch(1.0))
             .bottom(Stretch(1.0));
