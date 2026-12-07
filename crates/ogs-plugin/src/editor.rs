@@ -450,7 +450,7 @@ impl Model for Data {
                 cx.set_user_scale_factor(next);
             }
             UiMsg::ZoomReset => {
-                cx.set_user_scale_factor(DEFAULT_SCALE);
+                cx.set_user_scale_factor(clamp_scale(1.0));
             }
             UiMsg::ZoomIn => {
                 let next = clamp_scale(cx.user_scale_factor() + 0.1);
