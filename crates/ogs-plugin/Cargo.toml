@@ -21,3 +21,7 @@ crossbeam-channel = { workspace = true }
 parking_lot = { workspace = true }
 hound = { workspace = true }
 rfd = { workspace = true }
+
+[dev-dependencies]
+# Same source as nih_plug's `assert_process_allocs`, so the test uses its allocator.
+assert_no_alloc = { git = "https://github.com/robbert-vdh/rust-assert-no-alloc.git", branch = "feature/nested-permit-forbid" }

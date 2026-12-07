@@ -198,6 +198,100 @@ const STRINGS: &[(&str, [&str; 3])] = &[
     ("high", ["High", "Agudo", "Agudo"]),
     ("presence", ["Presence", "Presença", "Presencia"]),
     ("output", ["Output", "Saída", "Salida"]),
+    // Test signal.
+    ("test_short", ["TEST", "TESTE", "PRUEBA"]),
+    ("play", ["Play", "Tocar", "Reproducir"]),
+    ("stop", ["Stop", "Parar", "Detener"]),
+    ("load_wav", ["Load WAV", "Abrir WAV", "Abrir WAV"]),
+    (
+        "pattern_clean_chords",
+        ["Clean chords", "Acordes limpos", "Acordes limpios"],
+    ),
+    ("pattern_pop_strum", ["Pop strum", "Levada pop", "Rasgueo pop"]),
+    ("pattern_funk", ["Funk 16ths", "Funk semicolcheia", "Funk semicorchea"]),
+    (
+        "pattern_palm_mute",
+        ["Palm-mute rock", "Rock com abafado", "Rock con apagado"],
+    ),
+    (
+        "pattern_arpeggio",
+        ["Arpeggio ballad", "Balada dedilhada", "Balada arpegiada"],
+    ),
+    ("pattern_blues_lick", ["Blues lick", "Frase de blues", "Frase de blues"]),
+    ("pattern_staccato", ["Staccato stabs", "Acordes curtos", "Acordes cortos"]),
+    ("pattern_wav_file", ["File: {name}", "Arquivo: {name}", "Archivo: {name}"]),
+    (
+        "test_playing",
+        [
+            "Test signal on: {name}. It replaces the input.",
+            "Sinal de teste ligado: {name}. Ele substitui a entrada.",
+            "Señal de prueba activa: {name}. Reemplaza la entrada.",
+        ],
+    ),
+    (
+        "test_stopped",
+        [
+            "Test signal off: back to the live input.",
+            "Sinal de teste desligado: de volta à entrada ao vivo.",
+            "Señal de prueba apagada: vuelve la entrada en vivo.",
+        ],
+    ),
+    (
+        "wav_loaded",
+        [
+            "Test signal: {name} ({seconds} s), looping.",
+            "Sinal de teste: {name} ({seconds} s), em loop.",
+            "Señal de prueba: {name} ({seconds} s), en bucle.",
+        ],
+    ),
+    (
+        "wav_truncated",
+        [
+            "Test signal: {name}, first {seconds} s only, looping.",
+            "Sinal de teste: {name}, só os primeiros {seconds} s, em loop.",
+            "Señal de prueba: {name}, solo los primeros {seconds} s, en bucle.",
+        ],
+    ),
+    (
+        "wav_error",
+        [
+            "Could not open the WAV file: {error}",
+            "Não foi possível abrir o WAV: {error}",
+            "No se pudo abrir el WAV: {error}",
+        ],
+    ),
+    (
+        "wav_error_header",
+        [
+            "Could not open the WAV file: invalid header.",
+            "Não foi possível abrir o WAV: cabeçalho inválido.",
+            "No se pudo abrir el WAV: cabecera inválida.",
+        ],
+    ),
+    (
+        "wav_error_bits",
+        [
+            "Could not open the WAV file: unsupported bit depth.",
+            "Não foi possível abrir o WAV: resolução de bits não suportada.",
+            "No se pudo abrir el WAV: profundidad de bits no admitida.",
+        ],
+    ),
+    (
+        "wav_error_empty",
+        [
+            "The WAV file has no audio.",
+            "O arquivo WAV não tem áudio.",
+            "El archivo WAV no tiene audio.",
+        ],
+    ),
+    (
+        "wav_error_too_large",
+        [
+            "The WAV file is too large to load.",
+            "O arquivo WAV é grande demais para carregar.",
+            "El archivo WAV es demasiado grande para cargarlo.",
+        ],
+    ),
 ];
 
 /// Translate a UI key into the given language.
