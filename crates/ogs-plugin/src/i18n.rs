@@ -253,11 +253,11 @@ const STRINGS: &[(&str, [&str; 3])] = &[
         ],
     ),
     (
-        "wav_error",
+        "wav_error_io",
         [
-            "Could not open the WAV file: {error}",
-            "Não foi possível abrir o WAV: {error}",
-            "No se pudo abrir el WAV: {error}",
+            "Could not open the WAV file.",
+            "Não foi possível abrir o WAV.",
+            "No se pudo abrir el WAV.",
         ],
     ),
     (
