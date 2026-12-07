@@ -4,6 +4,40 @@
 
 set -eu
 
+# Git passes one line per pushed ref on stdin:
+#   <local ref> <local sha> <remote ref> <remote sha>
+# Branch deletions (all-zero local sha) and tag pushes have no commits to check.
+# With no ref lines, which is what happens when the hook is run by hand, the
+# checks run as before.
+refs_seen=0
+needs_check=0
+
+if [ ! -t 0 ]; then
+    while read -r local_ref local_sha remote_ref remote_sha; do
+        # Ignore blank or malformed lines: they carry no ref to check.
+        [ -n "$local_sha" ] || continue
+        refs_seen=$((refs_seen + 1))
+        case $local_sha in
+            # An all-zero local sha means the remote ref is being deleted.
+            *[!0]*) ;;
+            *) continue ;;
+        esac
+        case $remote_ref in
+            refs/tags/*) continue ;;
+        esac
+        needs_check=1
+    done
+fi
+
+if [ "$refs_seen" -eq 0 ]; then
+    needs_check=1
+fi
+
+if [ "$needs_check" -eq 0 ]; then
+    echo "pre-push: nothing to check for branch deletions or tag pushes."
+    exit 0
+fi
+
 root=$(git rev-parse --show-toplevel)
 cd "$root"
 
