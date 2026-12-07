@@ -43,7 +43,9 @@ cargo run -p ogs-app --release
 
 Run `fmt`, `clippy`, and `test` before opening a PR. GitHub Actions runs the checks in
 `.github/workflows/ci.yml` on Linux, macOS, and Windows for pushes to `main` and for pull requests.
-The `pre-push` hook (`./tools/install-hooks.sh`) is an optional local mirror of these checks.
+The hooks in `.githooks/` (`./tools/install-hooks.sh`) are optional local helpers: `pre-push`
+mirrors these checks, and `commit-msg` strips AI co-author and session trailers so the history
+lists only human authors.
 
 ## Pedal names are intentional
 
@@ -85,6 +87,7 @@ layer. New UI strings must be added in all three languages.
 - Run `fmt`, `clippy`, and `test` before pushing.
 - Do not commit directly to `main`.
 - Do not force-push `main`.
+- Commit history lists only human authors: no AI co-author or session trailers.
 - Track tasks in GitHub Issues.
 
 ## Pull request review protocol
