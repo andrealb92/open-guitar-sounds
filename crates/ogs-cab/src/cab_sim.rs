@@ -2,6 +2,10 @@ use crate::ir::{IrData, MAX_IR_SAMPLES};
 use ogs_dsp::biquad::{Biquad, BiquadKind};
 use ogs_dsp::util::{clamp, DcBlock};
 
+/// Sample rate used when an in-memory IR carries none. The WAV loader rejects a
+/// zero rate, so this only affects IRs built in code.
+const DEFAULT_IR_SAMPLE_RATE: u32 = 48_000;
+
 /// An impulse response and its delay line, fully built and ready to install.
 ///
 /// Building one allocates, so it must happen off the audio thread. Installing it with
@@ -10,6 +14,10 @@ use ogs_dsp::util::{clamp, DcBlock};
 pub struct PreparedIr {
     ir: Vec<f32>,
     ring: Vec<f32>,
+    /// Cap-safe copy of the source-rate IR, kept so a later sample-rate change
+    /// re-renders from the original instead of the already-truncated convolution IR.
+    source: Vec<f32>,
+    source_sr: u32,
     sr: f32,
     name: String,
 }
@@ -17,6 +25,11 @@ pub struct PreparedIr {
 impl PreparedIr {
     /// Sanitizes `ir` (non-finite samples zeroed, length capped at
     /// [`MAX_IR_SAMPLES`]), resamples it to `target_sr` and allocates its delay line.
+    ///
+    /// The resampler input is capped to the source frames that can still reach the
+    /// output, so a long low-rate IR cannot expand into a much larger buffer at a high
+    /// target rate. The tail is faded whenever frames are dropped, before or after
+    /// resampling.
     ///
     /// Allocates: call it from a non-audio thread.
     pub fn new(ir: &IrData, target_sr: u32) -> Result<Self, String> {
@@ -26,13 +39,28 @@ impl PreparedIr {
         if ir.sample_rate == 0 || target_sr == 0 {
             return Err("invalid sample rate".to_string());
         }
-        let ir = ir.resample_linear(target_sr).sanitized(MAX_IR_SAMPLES);
+        // Keep the cap-safe original for re-preparation. The copy is bounded by the
+        // same limit as the WAV loader, so it cannot exceed what loading already cost.
+        let source = ir.sanitized_source();
+        let (capped, truncated) = source.capped_for_resample(MAX_IR_SAMPLES, target_sr);
+        let resampled = capped.resample_linear(target_sr);
+        // A capped source always lost its tail, so it always needs the fade. A source
+        // that fits can still resample to a few frames past the cap (171 frames at
+        // 8 kHz become 4104 at 192 kHz); `sanitized` fades whenever it has to cut the
+        // resampled buffer, which keeps the truncation contract in one place.
+        let ir = if truncated {
+            resampled.capped(MAX_IR_SAMPLES, true)
+        } else {
+            resampled.sanitized(MAX_IR_SAMPLES)
+        };
         if ir.samples.is_empty() {
             return Err("empty IR".to_string());
         }
         Ok(Self {
             ring: vec![0.0; ir.samples.len()],
             ir: ir.samples,
+            source: source.samples,
+            source_sr: source.sample_rate,
             sr: target_sr as f32,
             name: ir.name,
         })
@@ -45,6 +73,9 @@ impl PreparedIr {
 pub struct CabSim {
     ir: Vec<f32>,
     ring: Vec<f32>,
+    /// Cap-safe source-rate IR used to re-prepare for a new sample rate.
+    source: Vec<f32>,
+    source_sr: u32,
     pos: usize,
     sr: f32,
     // controls
@@ -77,6 +108,8 @@ impl CabSim {
         Self {
             ir: Vec::new(),
             ring: Vec::new(),
+            source: Vec::new(),
+            source_sr: sr.max(1.0) as u32,
             pos: 0,
             sr,
             low: 0.5,
@@ -112,6 +145,8 @@ impl CabSim {
         let old = PreparedIr {
             ir: std::mem::replace(&mut self.ir, prepared.ir),
             ring: std::mem::replace(&mut self.ring, prepared.ring),
+            source: std::mem::replace(&mut self.source, prepared.source),
+            source_sr: std::mem::replace(&mut self.source_sr, prepared.source_sr),
             sr: self.sr,
             name: std::mem::replace(&mut self.ir_name, prepared.name),
         };
@@ -120,7 +155,19 @@ impl CabSim {
         old
     }
 
+    /// Builds a cabinet from an IR.
+    ///
+    /// In-memory IRs may carry no sample rate; those fall back to 48 kHz. An
+    /// empty IR becomes a single-sample impulse. The constructor never fails: if
+    /// preparing the IR is rejected, it installs that impulse so the convolution
+    /// path is never left empty.
     pub fn from_ir(mut ir: IrData) -> Self {
+        // The WAV loader rejects a zero rate, but IRs built in memory may carry
+        // none. Fall back to the default rate so construction never fails and
+        // the filters are always built for a valid sample rate.
+        if ir.sample_rate == 0 {
+            ir.sample_rate = DEFAULT_IR_SAMPLE_RATE;
+        }
         let sr = ir.sample_rate as f32;
         // Keep the historical fallback for the constructor: a missing IR becomes
         // a single-sample impulse instead of failing construction.
@@ -128,7 +175,20 @@ impl CabSim {
             ir.samples = vec![1.0];
         }
         let mut sim = Self::new_empty(sr);
-        let _ = sim.set_ir(ir); // Cannot fail: samples were made non-empty above.
+        if sim.set_ir(ir).is_err() {
+            // Defensive: the normalized input above is valid. Never leave the
+            // convolution without an IR, which would pass audio but skip the
+            // cabinet; a single-sample impulse keeps the path finite.
+            let fallback = PreparedIr {
+                ir: vec![1.0],
+                ring: vec![0.0],
+                source: vec![1.0],
+                source_sr: sr as u32,
+                sr,
+                name: "impulse".to_string(),
+            };
+            let _old = sim.install_ir(fallback);
+        }
         sim
     }
 
@@ -148,16 +208,29 @@ impl CabSim {
     }
 
     pub fn prepare(&mut self, sr: f32) {
+        if !sr.is_finite() || sr <= 0.0 {
+            // Ignore an invalid host rate instead of building invalid filter
+            // coefficients; the previous prepared state stays usable.
+            return;
+        }
         if (self.sr - sr).abs() > 1.0 {
-            // resample IR
-            let ir = IrData {
-                samples: self.ir.clone(),
-                sample_rate: self.sr as u32,
+            // Re-render from the cap-safe source IR. Resampling the IR that was
+            // already truncated for the previous rate would lose the tail on
+            // repeated sample-rate changes.
+            let source = IrData {
+                samples: self.source.clone(),
+                sample_rate: self.source_sr,
                 name: self.ir_name.clone(),
             };
-            let ir = ir.resample_linear(sr as u32);
-            // Non-empty by invariant (`from_ir`/`set_ir` never leave `ir` empty).
-            let _ = self.set_ir(ir);
+            match PreparedIr::new(&source, sr as u32) {
+                Ok(prepared) => {
+                    let _old = self.install_ir(prepared);
+                }
+                Err(_) => {
+                    // No usable source (should not happen after from_ir/set_ir).
+                    // Keep the current IR and its rate rather than panicking.
+                }
+            }
         } else {
             self.sr = sr;
         }
@@ -314,17 +387,85 @@ mod tests {
 
     #[test]
     fn long_ir_is_capped_with_fade() {
+        // The input length and the expected cap are literals on purpose: deriving
+        // them from `MAX_IR_SAMPLES` would keep passing if the constant changed.
+        let mut samples = vec![0.0f32; 16_384];
+        samples[0] = 1.0;
         let ir = IrData {
-            samples: vec![1.0; MAX_IR_SAMPLES * 4],
+            samples,
             sample_rate: 48000,
             name: "long".to_string(),
         };
         let mut cab = CabSim::default();
         cab.set_ir(ir).expect("long IR is truncated, not rejected");
-        assert_eq!(cab.ir.len(), MAX_IR_SAMPLES);
-        assert_eq!(cab.ring.len(), MAX_IR_SAMPLES);
+        assert_eq!(cab.ir.len(), 4096);
+        assert_eq!(cab.ring.len(), 4096);
         assert_eq!(cab.ir[0], 1.0);
-        assert!(cab.ir[MAX_IR_SAMPLES - 1].abs() < 0.05);
+        assert!(cab.ir[4095].abs() < 0.05);
+    }
+
+    #[test]
+    fn resampled_ir_at_the_cap_boundary_is_faded() {
+        // 171 frames at 8 kHz resample to 4104 frames at 192 kHz, so the source is
+        // not pre-capped but the resampled buffer still has to be cut. The cut must
+        // fade instead of ending on a hard step.
+        let ir = IrData {
+            samples: vec![1.0; 171],
+            sample_rate: 8_000,
+            name: "boundary".to_string(),
+        };
+        let prepared = PreparedIr::new(&ir, 192_000).expect("prepare");
+        assert_eq!(prepared.ir.len(), 4096);
+        // Constant input, so a hard cut would leave 1.0 at the last sample.
+        assert!(prepared.ir[3968] > 0.99);
+        assert!(prepared.ir[4095].abs() < 0.05);
+        assert!(prepared.ir[4095] < prepared.ir[4080]);
+    }
+
+    #[test]
+    fn repeated_sample_rate_changes_preserve_the_ir_tail() {
+        // The impulse sits inside the 48 kHz cap but outside the cap that an
+        // intermediate 96 kHz prepare would keep if it resampled the already
+        // truncated IR.
+        let mut samples = vec![0.0f32; 8192];
+        samples[3000] = 1.0;
+        let ir = IrData {
+            samples,
+            sample_rate: 48_000,
+            name: "tail".to_string(),
+        };
+        let mut cab = CabSim::default();
+        cab.set_ir(ir).expect("IR accepted");
+        cab.prepare(96_000.0);
+        cab.prepare(48_000.0);
+
+        assert_eq!(cab.sr, 48_000.0);
+        // Literal on purpose: deriving it from `MAX_IR_SAMPLES` would keep passing
+        // if the constant changed.
+        assert_eq!(cab.ir.len(), 4096);
+        assert!(
+            (cab.ir[3000] - 1.0).abs() < 1e-3,
+            "IR tail lost after two rate changes: {}",
+            cab.ir[3000]
+        );
+    }
+
+    #[test]
+    fn from_ir_with_zero_sample_rate_uses_a_valid_rate() {
+        let ir = IrData {
+            samples: vec![1.0, 0.5, 0.25],
+            sample_rate: 0,
+            name: "zero-rate".to_string(),
+        };
+        let mut cab = CabSim::from_ir(ir);
+        assert_eq!(cab.sr, 48_000.0);
+        assert_eq!(cab.ir.len(), 3);
+        assert_eq!(cab.ring.len(), 3);
+        assert_eq!(cab.ir_name(), "zero-rate");
+
+        let mut block = vec![1.0f32; 64];
+        cab.process(&mut block);
+        assert!(block.iter().all(|v| v.is_finite()));
     }
 
     #[test]
@@ -382,5 +523,11 @@ mod tests {
             name: "z".to_string(),
         };
         assert!(PreparedIr::new(&zero_sr, 48000).is_err());
+        let valid = IrData {
+            samples: vec![1.0],
+            sample_rate: 48000,
+            name: "v".to_string(),
+        };
+        assert!(PreparedIr::new(&valid, 0).is_err());
     }
 }
