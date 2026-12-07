@@ -43,18 +43,27 @@ The UI can display generic names, inspired-by names, or both. No manufacturer lo
     directory is not searched.
   - The host and UI parameters can lag behind the board until the matching parameter moves.
     Saving a preset from the UI stores the host parameter values.
-  - The MIDI map lives in `open-guitar-sounds/midi-map.json` under the platform config directory
-    (`$XDG_CONFIG_HOME`, then `~/.config`, on Linux; `~/Library/Application Support` on macOS;
-    `%APPDATA%` on Windows), and Program Change presets live in `open-guitar-sounds/presets/NN.ogsboard`
-    in the same directory. The old `~/.config/open-guitar-sounds/` location is still read when the
-    new one has no file (read-only; writes go to the new location). The map is replaced atomically only when it changes (a successful learn, a preset load or a
+  - The MIDI map lives in `open-guitar-sounds/midi-map.json` under the platform config directory:
+    `$XDG_CONFIG_HOME` (when absolute), then `$HOME/.config`, on Linux;
+    `$HOME/Library/Application Support` on macOS; `%APPDATA%` (when absolute), then the home
+    directory's `AppData\Roaming`, on Windows. The home directory is `$HOME`, or `%USERPROFILE%`
+    when `HOME` is unset. Program Change presets live in `open-guitar-sounds/presets/NN.ogsboard`
+    in the same directory.
+  - The old `~/.config/open-guitar-sounds/` location is only a read-only fallback: its MIDI map is
+    used only when the platform location has no file, and its presets are tried only when the
+    platform location has no loadable copy. A stale file there is ignored once the new location has
+    one. Nothing is written through this fallback; every write targets the platform config
+    directory. On Linux that directory is the same `~/.config/open-guitar-sounds` path by default,
+    so the fallback only points elsewhere when `$XDG_CONFIG_HOME` is set.
+  - The map is replaced atomically only when it changes (a successful learn, a preset load or a
     Program Change); changes made while the editor is closed are only written on unload. Atomic
     replacement keeps readers from seeing a partially written file, but power-loss durability is not
-    guaranteed. The map is read once per instance, the first read is final whatever its result, and
-    concurrent writers are serialized so the last writer wins. A crash or hard host termination
-    cannot run the unload path, so the last few seconds of changes may be lost. The editor tick
-    reads the dirty flag instead of cloning and rewriting the map every few seconds, and a failed
-    write backs off before retrying.
+    guaranteed.
+  - The map is read once per instance, the first read is final whatever its result, and concurrent
+    writers are serialized so the last writer wins. A crash or hard host termination cannot run the
+    unload path, so the last few seconds of changes may be lost. The editor tick reads the dirty flag
+    instead of cloning and rewriting the map every few seconds, and a failed write backs off before
+    retrying.
   - The map is global to the user, not stored per instance in the host state; per-instance
     persistence is a follow-up.
   - Host automation wins over a MIDI override for the same parameter once that parameter changes.
