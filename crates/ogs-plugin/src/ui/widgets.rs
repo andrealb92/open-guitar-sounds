@@ -872,6 +872,10 @@ impl View for Logo {
     fn draw(&self, cx: &mut DrawContext, canvas: &mut Canvas) {
         let b = cx.bounds();
         let s = b.w.min(b.h);
+        if !b.x.is_finite() || !b.y.is_finite() || !b.w.is_finite() || !b.h.is_finite() || s <= 1.0
+        {
+            return;
+        }
         let x = b.x + (b.w - s) * 0.5;
         let y = b.y + (b.h - s) * 0.5;
         let cx_pt = x + s * 0.5;
