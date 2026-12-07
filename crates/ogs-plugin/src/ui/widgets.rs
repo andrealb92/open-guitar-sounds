@@ -1,4 +1,5 @@
-//! Custom-drawn widgets for the editor: knobs, LEDs, footswitches, level meters and pedal plates.
+//! Custom-drawn widgets for the editor: hardware-authentic knobs, LEDs, footswitches,
+//! stompbox enclosures, drag handles, level meters, logo and backdrop.
 //!
 //! Everything is drawn with the vizia canvas (femtovg) so the editor does not depend on bitmap
 //! assets and scales cleanly with the window DPI.
@@ -8,10 +9,10 @@ use nih_plug_vizia::vizia::prelude::*;
 use nih_plug_vizia::vizia::vg;
 use nih_plug_vizia::widgets::param_base::ParamWidgetBase;
 use nih_plug_vizia::widgets::util::ModifiersExt;
-use std::f32::consts::PI;
+use std::f32::consts::{PI, TAU};
 use std::sync::Arc;
 
-use super::theme::Palette;
+use super::theme::{EnclosureStyle, FootswitchStyle, KnobStyle, Palette};
 
 /// Angle (degrees from 12 o'clock) swept by a knob on each side of its centre position.
 const KNOB_SWEEP_DEG: f32 = 140.0;
@@ -52,7 +53,8 @@ fn mix(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
 // Knob
 // ---------------------------------------------------------------------------------------------
 
-/// A rotary control bound to a [`FloatParam`]-like parameter.
+/// A rotary control bound to a [`FloatParam`]-like parameter, rendered in a specific stompbox
+/// hardware knob style.
 ///
 /// Drag vertically to change the value, hold Shift for fine control, scroll for steps, and
 /// double-click (or Ctrl/Cmd-click) to reset to the default.
@@ -62,6 +64,7 @@ pub struct Knob {
     gui: Arc<dyn GuiContext>,
     param_ptr: ParamPtr,
     accent: [u8; 3],
+    style: KnobStyle,
     drag_active: bool,
     last_y: f32,
     scrolled_lines: f32,
@@ -74,6 +77,7 @@ impl Knob {
         params: L,
         params_to_param: FMap,
         accent: [u8; 3],
+        style: KnobStyle,
     ) -> Handle<'_, Self>
     where
         L: Lens<Target = Params> + Clone,
@@ -89,6 +93,7 @@ impl Knob {
             gui,
             param_ptr,
             accent,
+            style,
             drag_active: false,
             last_y: 0.0,
             scrolled_lines: 0.0,
@@ -98,7 +103,6 @@ impl Knob {
     }
 
     fn begin_drag(&mut self, cx: &mut EventContext) {
-        // A second mouse-down without a mouse-up must not open a nested gesture.
         if self.drag_active {
             return;
         }
@@ -110,7 +114,6 @@ impl Knob {
         self.last_y = cx.mouse().cursory;
     }
 
-    /// End the current drag gesture, if any.
     fn end_drag(&mut self, cx: &mut EventContext) {
         if self.drag_active {
             self.drag_active = false;
@@ -129,9 +132,6 @@ impl Knob {
 }
 
 impl Drop for Knob {
-    /// The editor rebuilds its widgets when the language, name mode or chain order changes (for
-    /// example through host automation). If that happens mid-drag, the mouse-up never reaches
-    /// this knob, so close the gesture here to keep the host's undo and automation state sane.
     fn drop(&mut self) {
         if self.drag_active {
             // SAFETY: `param_ptr` points into the plugin's params, which outlive the editor, and
@@ -159,7 +159,6 @@ impl View for Knob {
             }
             WindowEvent::MouseDoubleClick(MouseButton::Left)
             | WindowEvent::MouseDown(MouseButton::Right) => {
-                // Close any gesture still open so the reset is never nested inside it.
                 self.end_drag(cx);
                 self.reset(cx);
                 meta.consume();
@@ -172,7 +171,6 @@ impl View for Knob {
             }
             WindowEvent::MouseMove(_x, y) => {
                 if self.drag_active {
-                    // Work incrementally so toggling Shift mid-drag does not make the value jump.
                     let dy = self.last_y - *y;
                     self.last_y = *y;
                     let factor = if cx.modifiers().shift() {
@@ -186,7 +184,6 @@ impl View for Knob {
                 }
             }
             WindowEvent::MouseScroll(_x, y) => {
-                // A non-finite scroll delta would otherwise make the loops below spin forever.
                 if y.is_finite() {
                     self.scrolled_lines += y;
                 }
@@ -226,185 +223,337 @@ impl View for Knob {
         let cxp = b.x + b.w * 0.5;
         let cyp = b.y + b.h * 0.5;
         let size = b.w.min(b.h);
-        // Outer radius of the value ring; the body sits inside it.
-        let ring_r = size * 0.5 - size * 0.03;
-        let body_r = ring_r * 0.74;
+        let ring_r = size * 0.47;
+        let body_r = ring_r * 0.78;
         let hovered = mouse_inside(cx, &b) || self.drag_active;
 
         let start = (-KNOB_SWEEP_DEG - 90.0).to_radians();
         let end = (KNOB_SWEEP_DEG - 90.0).to_radians();
         let angle = start + (end - start) * value;
 
-        // Soft drop shadow under the body.
-        let shadow = vg::Paint::radial_gradient(
-            cxp,
-            cyp + body_r * 0.16,
-            body_r * 0.8,
-            body_r * 1.42,
-            vg::Color::rgba(0, 0, 0, 150),
-            vg::Color::rgba(0, 0, 0, 0),
-        );
-        let mut path = vg::Path::new();
-        path.circle(cxp, cyp + body_r * 0.16, body_r * 1.42);
-        canvas.fill_path(&path, &shadow);
-
-        // Value ring: dark track, then a glowing active arc.
-        let ring_w = (size * 0.045).max(2.0);
-        let mut track = vg::Path::new();
-        track.arc(cxp, cyp, ring_r, end, start, vg::Solidity::Solid);
-        let mut track_paint = vg::Paint::color(vg::Color::rgba(0, 0, 0, 120));
-        track_paint.set_line_width(ring_w);
-        track_paint.set_line_cap(vg::LineCap::Round);
-        canvas.stroke_path(&track, &track_paint);
-
-        if value > 0.002 {
-            let mut arc = vg::Path::new();
-            arc.arc(cxp, cyp, ring_r, angle, start, vg::Solidity::Solid);
-            // Glow first, crisp arc on top.
-            let mut glow = vg::Paint::color(rgba(
-                [self.accent[0], self.accent[1], self.accent[2], 70],
-                1.0,
-            ));
-            glow.set_line_width(ring_w * 2.8);
-            glow.set_line_cap(vg::LineCap::Round);
-            canvas.stroke_path(&arc, &glow);
-            let mut crisp = vg::Paint::color(rgb(self.accent));
-            crisp.set_line_width(ring_w);
-            crisp.set_line_cap(vg::LineCap::Round);
-            canvas.stroke_path(&arc, &crisp);
-        }
-
-        // Scale ticks just outside the ring.
-        let tick_in = ring_r + ring_w * 0.9;
-        let tick_out = ring_r + ring_w * 0.9 + size * 0.025;
+        // Subtle printed scale ticks around the knob perimeter.
+        let tick_in = body_r * 1.08;
+        let tick_out = ring_r;
         let mut ticks = vg::Path::new();
         for i in 0..=10 {
             let a = start + (end - start) * (i as f32 / 10.0);
             ticks.move_to(cxp + a.cos() * tick_in, cyp + a.sin() * tick_in);
             ticks.line_to(cxp + a.cos() * tick_out, cyp + a.sin() * tick_out);
         }
-        let mut tick_paint = vg::Paint::color(vg::Color::rgba(255, 255, 255, 46));
-        tick_paint.set_line_width(1.0);
+        let mut tick_paint = vg::Paint::color(vg::Color::rgba(0, 0, 0, 75));
+        tick_paint.set_line_width(1.1);
         canvas.stroke_path(&ticks, &tick_paint);
 
-        // Knurled skirt: a darker disc with fine ridges around its edge.
-        let skirt_r = body_r;
-        let mut skirt = vg::Path::new();
-        skirt.circle(cxp, cyp, skirt_r);
-        let skirt_paint = vg::Paint::linear_gradient_stops(
-            cxp,
-            cyp - skirt_r,
-            cxp,
-            cyp + skirt_r,
-            [
-                (0.0, vg::Color::rgb(78, 80, 88)),
-                (0.5, vg::Color::rgb(34, 35, 40)),
-                (1.0, vg::Color::rgb(14, 14, 17)),
-            ],
+        // Soft cast shadow under the knob body.
+        let shadow = vg::Paint::radial_gradient(
+            cxp + body_r * 0.06,
+            cyp + body_r * 0.18,
+            body_r * 0.72,
+            body_r * 1.38,
+            vg::Color::rgba(0, 0, 0, 165),
+            vg::Color::rgba(0, 0, 0, 0),
         );
-        canvas.fill_path(&skirt, &skirt_paint);
+        let mut sp = vg::Path::new();
+        sp.circle(cxp + body_r * 0.06, cyp + body_r * 0.18, body_r * 1.38);
+        canvas.fill_path(&sp, &shadow);
 
-        let ridges = 40;
-        let mut ridge_path = vg::Path::new();
-        for i in 0..ridges {
-            let a = i as f32 / ridges as f32 * 2.0 * PI;
-            ridge_path.move_to(cxp + a.cos() * skirt_r * 0.9, cyp + a.sin() * skirt_r * 0.9);
-            ridge_path.line_to(
-                cxp + a.cos() * skirt_r * 0.99,
-                cyp + a.sin() * skirt_r * 0.99,
-            );
+        match self.style {
+            KnobStyle::FlutedBlack => draw_knob_fluted(canvas, cxp, cyp, body_r, angle, 6, false),
+            KnobStyle::MxrFluted => draw_knob_fluted(canvas, cxp, cyp, body_r, angle, 10, true),
+            KnobStyle::BossCap(cap) => draw_knob_boss(canvas, cxp, cyp, body_r, angle, cap),
+            KnobStyle::SilverSkirt => draw_knob_silver_skirt(canvas, cxp, cyp, body_r, angle),
+            KnobStyle::MachinedAluminum => {
+                draw_knob_machined(canvas, cxp, cyp, body_r, angle, self.accent)
+            }
         }
-        let mut ridge_paint = vg::Paint::color(vg::Color::rgba(255, 255, 255, 34));
-        ridge_paint.set_line_width(1.0);
-        canvas.stroke_path(&ridge_path, &ridge_paint);
 
-        // Brushed metal cap.
-        let cap_r = skirt_r * 0.8;
-        let mut cap = vg::Path::new();
-        cap.circle(cxp, cyp, cap_r);
-        let cap_paint = vg::Paint::linear_gradient_stops(
-            cxp - cap_r,
-            cyp - cap_r,
-            cxp + cap_r,
-            cyp + cap_r,
-            [
-                (0.0, vg::Color::rgb(226, 228, 233)),
-                (0.45, vg::Color::rgb(142, 146, 156)),
-                (1.0, vg::Color::rgb(64, 66, 74)),
-            ],
-        );
-        canvas.fill_path(&cap, &cap_paint);
-        let mut cap_edge = vg::Paint::color(vg::Color::rgba(0, 0, 0, 120));
-        cap_edge.set_line_width(1.0);
-        canvas.stroke_path(&cap, &cap_edge);
-
-        // Concentric brushing lines.
-        let mut brush = vg::Path::new();
-        for i in 1..5 {
-            brush.circle(cxp, cyp, cap_r * (i as f32 / 5.0));
-        }
-        let mut brush_paint = vg::Paint::color(vg::Color::rgba(255, 255, 255, 18));
-        brush_paint.set_line_width(1.0);
-        canvas.stroke_path(&brush, &brush_paint);
-
-        // Specular highlight.
-        let mut shine = vg::Path::new();
-        shine.ellipse(
-            cxp - cap_r * 0.22,
-            cyp - cap_r * 0.42,
-            cap_r * 0.5,
-            cap_r * 0.28,
-        );
-        canvas.fill_path(
-            &shine,
-            &vg::Paint::radial_gradient(
-                cxp - cap_r * 0.22,
-                cyp - cap_r * 0.42,
-                0.0,
-                cap_r * 0.5,
-                vg::Color::rgba(255, 255, 255, 80),
-                vg::Color::rgba(255, 255, 255, 0),
-            ),
-        );
-
-        // Pointer line.
-        let mut pointer = vg::Path::new();
-        pointer.move_to(
-            cxp + angle.cos() * cap_r * 0.28,
-            cyp + angle.sin() * cap_r * 0.28,
-        );
-        pointer.line_to(
-            cxp + angle.cos() * cap_r * 0.9,
-            cyp + angle.sin() * cap_r * 0.9,
-        );
-        let mut pointer_shadow = vg::Paint::color(vg::Color::rgba(0, 0, 0, 90));
-        pointer_shadow.set_line_width((size * 0.075).max(3.0));
-        pointer_shadow.set_line_cap(vg::LineCap::Round);
-        canvas.stroke_path(&pointer, &pointer_shadow);
-        let mut pointer_paint = vg::Paint::color(rgb(mix(self.accent, [255, 255, 255], 0.1)));
-        pointer_paint.set_line_width((size * 0.05).max(2.0));
-        pointer_paint.set_line_cap(vg::LineCap::Round);
-        canvas.stroke_path(&pointer, &pointer_paint);
-
-        // Hover/drag halo.
+        // Subtle focus/hover ring.
         if hovered {
             let mut halo = vg::Path::new();
-            halo.circle(cxp, cyp, skirt_r + 1.5);
+            halo.circle(cxp, cyp, body_r + 2.2);
             let mut halo_paint = vg::Paint::color(rgba(
-                [self.accent[0], self.accent[1], self.accent[2], 90],
+                [self.accent[0], self.accent[1], self.accent[2], 140],
                 1.0,
             ));
-            halo_paint.set_line_width(1.5);
+            halo_paint.set_line_width(1.6);
             canvas.stroke_path(&halo, &halo_paint);
         }
     }
+}
+
+/// Fluted black stompbox knob (TS-808/TS9 with 6 flutes, or MXR Phase 90 with 10 rubber ridges).
+fn draw_knob_fluted(
+    canvas: &mut Canvas,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    angle: f32,
+    flutes: usize,
+    mxr_grip: bool,
+) {
+    // Base skirt disc.
+    let mut base = vg::Path::new();
+    base.circle(cx, cy, r);
+    canvas.fill_path(
+        &base,
+        &vg::Paint::linear_gradient(
+            cx,
+            cy - r,
+            cx,
+            cy + r,
+            vg::Color::rgb(52, 54, 60),
+            vg::Color::rgb(12, 13, 16),
+        ),
+    );
+
+    // Fluted perimeter lobes rotating with `angle`.
+    let mut lobe_path = vg::Path::new();
+    let steps = flutes * 6;
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let a = angle + t * TAU;
+        let wave = (t * flutes as f32 * TAU).cos();
+        let depth = if mxr_grip { 0.085 } else { 0.065 };
+        let rad = r * (0.94 + depth * wave);
+        let (px, py) = (cx + a.cos() * rad, cy + a.sin() * rad);
+        if i == 0 {
+            lobe_path.move_to(px, py);
+        } else {
+            lobe_path.line_to(px, py);
+        }
+    }
+    lobe_path.close();
+    canvas.fill_path(
+        &lobe_path,
+        &vg::Paint::linear_gradient(
+            cx - r,
+            cy - r,
+            cx + r,
+            cy + r,
+            vg::Color::rgb(64, 66, 74),
+            vg::Color::rgb(16, 17, 21),
+        ),
+    );
+    let mut rim = vg::Paint::color(vg::Color::rgba(0, 0, 0, 150));
+    rim.set_line_width(1.0);
+    canvas.stroke_path(&lobe_path, &rim);
+
+    // Matte top cap.
+    let cap_r = r * 0.72;
+    let mut cap = vg::Path::new();
+    cap.circle(cx, cy, cap_r);
+    canvas.fill_path(
+        &cap,
+        &vg::Paint::radial_gradient(
+            cx - cap_r * 0.25,
+            cy - cap_r * 0.3,
+            0.0,
+            cap_r * 1.2,
+            vg::Color::rgb(68, 70, 78),
+            vg::Color::rgb(20, 21, 26),
+        ),
+    );
+
+    // Bold white pointer bar.
+    let mut ptr = vg::Path::new();
+    ptr.move_to(
+        cx + angle.cos() * cap_r * 0.12,
+        cy + angle.sin() * cap_r * 0.12,
+    );
+    ptr.line_to(cx + angle.cos() * r * 0.92, cy + angle.sin() * r * 0.92);
+    let mut pp = vg::Paint::color(vg::Color::rgb(246, 247, 250));
+    pp.set_line_width((r * 0.15).max(2.4));
+    pp.set_line_cap(vg::LineCap::Round);
+    canvas.stroke_path(&ptr, &pp);
+}
+
+/// Classic Japanese compact knob (DS-1 / DD-3 / DM-2): black ribbed skirt + colored metallic cap.
+fn draw_knob_boss(canvas: &mut Canvas, cx: f32, cy: f32, r: f32, angle: f32, cap_rgb: [u8; 3]) {
+    // Black cylindrical skirt with fine vertical grip ribs.
+    let mut skirt = vg::Path::new();
+    skirt.circle(cx, cy, r);
+    canvas.fill_path(
+        &skirt,
+        &vg::Paint::linear_gradient(
+            cx,
+            cy - r,
+            cx,
+            cy + r,
+            vg::Color::rgb(58, 60, 68),
+            vg::Color::rgb(12, 13, 16),
+        ),
+    );
+
+    let mut ribs = vg::Path::new();
+    for i in 0..24 {
+        let a = angle + i as f32 / 24.0 * TAU;
+        ribs.move_to(cx + a.cos() * r * 0.78, cy + a.sin() * r * 0.78);
+        ribs.line_to(cx + a.cos() * r * 0.98, cy + a.sin() * r * 0.98);
+    }
+    let mut rp = vg::Paint::color(vg::Color::rgba(255, 255, 255, 24));
+    rp.set_line_width(1.0);
+    canvas.stroke_path(&ribs, &rp);
+
+    // Inner dark collar.
+    let mut collar = vg::Path::new();
+    collar.circle(cx, cy, r * 0.78);
+    canvas.fill_path(&collar, &vg::Paint::color(vg::Color::rgb(20, 21, 25)));
+
+    // Colored brushed metallic top disc.
+    let cap_r = r * 0.68;
+    let hi = mix(cap_rgb, [255, 255, 255], 0.35);
+    let lo = mix(cap_rgb, [0, 0, 0], 0.35);
+    let mut cap = vg::Path::new();
+    cap.circle(cx, cy, cap_r);
+    canvas.fill_path(
+        &cap,
+        &vg::Paint::linear_gradient(
+            cx - cap_r,
+            cy - cap_r,
+            cx + cap_r,
+            cy + cap_r,
+            rgb(hi),
+            rgb(lo),
+        ),
+    );
+
+    // High-contrast pointer line extending across cap and skirt.
+    let mut ptr = vg::Path::new();
+    ptr.move_to(
+        cx + angle.cos() * cap_r * 0.25,
+        cy + angle.sin() * cap_r * 0.25,
+    );
+    ptr.line_to(cx + angle.cos() * r * 0.96, cy + angle.sin() * r * 0.96);
+    let mut p_shadow = vg::Paint::color(vg::Color::rgba(0, 0, 0, 140));
+    p_shadow.set_line_width((r * 0.18).max(3.2));
+    p_shadow.set_line_cap(vg::LineCap::Round);
+    canvas.stroke_path(&ptr, &p_shadow);
+    let mut p_fill = vg::Paint::color(vg::Color::rgb(252, 252, 254));
+    p_fill.set_line_width((r * 0.11).max(2.0));
+    p_fill.set_line_cap(vg::LineCap::Round);
+    canvas.stroke_path(&ptr, &p_fill);
+}
+
+/// Vintage CE-1 skirted knob: wide black fluted skirt with gleaming brushed silver top disc.
+fn draw_knob_silver_skirt(canvas: &mut Canvas, cx: f32, cy: f32, r: f32, angle: f32) {
+    let mut skirt = vg::Path::new();
+    skirt.circle(cx, cy, r);
+    canvas.fill_path(
+        &skirt,
+        &vg::Paint::linear_gradient(
+            cx,
+            cy - r,
+            cx,
+            cy + r,
+            vg::Color::rgb(62, 65, 74),
+            vg::Color::rgb(14, 15, 19),
+        ),
+    );
+
+    let cap_r = r * 0.74;
+    let mut cap = vg::Path::new();
+    cap.circle(cx, cy, cap_r);
+    canvas.fill_path(
+        &cap,
+        &vg::Paint::linear_gradient_stops(
+            cx - cap_r,
+            cy - cap_r,
+            cx + cap_r,
+            cy + cap_r,
+            [
+                (0.0, vg::Color::rgb(236, 240, 246)),
+                (0.45, vg::Color::rgb(168, 174, 186)),
+                (1.0, vg::Color::rgb(96, 102, 114)),
+            ],
+        ),
+    );
+    let mut rim = vg::Paint::color(vg::Color::rgba(0, 0, 0, 130));
+    rim.set_line_width(1.0);
+    canvas.stroke_path(&cap, &rim);
+
+    // Dark engraved pointer on the silver cap.
+    let mut ptr = vg::Path::new();
+    ptr.move_to(
+        cx + angle.cos() * cap_r * 0.2,
+        cy + angle.sin() * cap_r * 0.2,
+    );
+    ptr.line_to(
+        cx + angle.cos() * cap_r * 0.94,
+        cy + angle.sin() * cap_r * 0.94,
+    );
+    let mut pp = vg::Paint::color(vg::Color::rgb(18, 22, 32));
+    pp.set_line_width((r * 0.14).max(2.2));
+    pp.set_line_cap(vg::LineCap::Round);
+    canvas.stroke_path(&ptr, &pp);
+}
+
+/// Boutique machined aluminum knob (Cab Sim & I/O patchbays).
+fn draw_knob_machined(canvas: &mut Canvas, cx: f32, cy: f32, r: f32, angle: f32, accent: [u8; 3]) {
+    let mut skirt = vg::Path::new();
+    skirt.circle(cx, cy, r);
+    canvas.fill_path(
+        &skirt,
+        &vg::Paint::linear_gradient(
+            cx,
+            cy - r,
+            cx,
+            cy + r,
+            vg::Color::rgb(78, 82, 92),
+            vg::Color::rgb(18, 19, 24),
+        ),
+    );
+
+    // Fine knurling around outer skirt.
+    let mut knurl = vg::Path::new();
+    for i in 0..36 {
+        let a = i as f32 / 36.0 * TAU;
+        knurl.move_to(cx + a.cos() * r * 0.86, cy + a.sin() * r * 0.86);
+        knurl.line_to(cx + a.cos() * r * 0.99, cy + a.sin() * r * 0.99);
+    }
+    let mut kp = vg::Paint::color(vg::Color::rgba(255, 255, 255, 34));
+    kp.set_line_width(1.0);
+    canvas.stroke_path(&knurl, &kp);
+
+    // Chamfered silver ring.
+    let cap_r = r * 0.80;
+    let mut cap = vg::Path::new();
+    cap.circle(cx, cy, cap_r);
+    canvas.fill_path(
+        &cap,
+        &vg::Paint::linear_gradient(
+            cx - cap_r,
+            cy - cap_r,
+            cx + cap_r,
+            cy + cap_r,
+            vg::Color::rgb(54, 58, 68),
+            vg::Color::rgb(24, 26, 32),
+        ),
+    );
+    let mut chamfer = vg::Paint::color(vg::Color::rgba(220, 224, 234, 120));
+    chamfer.set_line_width(1.2);
+    canvas.stroke_path(&cap, &chamfer);
+
+    // Accent pointer line.
+    let mut ptr = vg::Path::new();
+    ptr.move_to(
+        cx + angle.cos() * cap_r * 0.25,
+        cy + angle.sin() * cap_r * 0.25,
+    );
+    ptr.line_to(
+        cx + angle.cos() * cap_r * 0.92,
+        cy + angle.sin() * cap_r * 0.92,
+    );
+    let mut pp = vg::Paint::color(rgb(mix(accent, [255, 255, 255], 0.2)));
+    pp.set_line_width((r * 0.13).max(2.2));
+    pp.set_line_cap(vg::LineCap::Round);
+    canvas.stroke_path(&ptr, &pp);
 }
 
 // ---------------------------------------------------------------------------------------------
 // LED
 // ---------------------------------------------------------------------------------------------
 
-/// A round indicator LED that lights up while the bound boolean lens is `true`.
+/// A round 5mm indicator LED that lights up while the bound boolean lens is `true`.
 pub struct Led<L: Lens<Target = bool>> {
     lit: L,
     color: [u8; 3],
@@ -431,22 +580,22 @@ impl<L: Lens<Target = bool>> View for Led<L> {
         let (x, y) = (b.x + b.w * 0.5, b.y + b.h * 0.5);
         if lit {
             let mut halo = vg::Path::new();
-            halo.circle(x, y, r * 3.0);
+            halo.circle(x, y, r * 3.4);
             canvas.fill_path(
                 &halo,
                 &vg::Paint::radial_gradient(
                     x,
                     y,
-                    r * 0.6,
-                    r * 3.0,
-                    rgba([self.color[0], self.color[1], self.color[2], 150], 1.0),
+                    r * 0.5,
+                    r * 3.4,
+                    rgba([self.color[0], self.color[1], self.color[2], 165], 1.0),
                     rgba([self.color[0], self.color[1], self.color[2], 0], 1.0),
                 ),
             );
         }
-        // Bezel.
+        // Dark chrome bezel.
         let mut bezel = vg::Path::new();
-        bezel.circle(x, y, r + 1.5);
+        bezel.circle(x, y, r + 1.6);
         canvas.fill_path(
             &bezel,
             &vg::Paint::linear_gradient(
@@ -454,18 +603,18 @@ impl<L: Lens<Target = bool>> View for Led<L> {
                 y - r,
                 x,
                 y + r,
-                vg::Color::rgb(20, 20, 24),
-                vg::Color::rgb(90, 92, 100),
+                vg::Color::rgb(18, 18, 22),
+                vg::Color::rgb(98, 102, 112),
             ),
         );
         let mut lens = vg::Path::new();
         lens.circle(x, y, r);
         let (hi, lo) = if lit {
-            (mix(self.color, [255, 255, 255], 0.65), self.color)
+            (mix(self.color, [255, 255, 255], 0.72), self.color)
         } else {
             (
-                mix(self.color, [0, 0, 0], 0.55),
-                mix(self.color, [0, 0, 0], 0.85),
+                mix(self.color, [0, 0, 0], 0.62),
+                mix(self.color, [0, 0, 0], 0.88),
             )
         };
         canvas.fill_path(
@@ -479,9 +628,10 @@ impl<L: Lens<Target = bool>> View for Led<L> {
 // Footswitch
 // ---------------------------------------------------------------------------------------------
 
-/// A chrome stomp switch bound to a boolean parameter.
+/// A hardware-styled stomp switch bound to a boolean parameter.
 pub struct Footswitch {
     param_base: ParamWidgetBase,
+    style: FootswitchStyle,
 }
 
 impl Footswitch {
@@ -489,6 +639,7 @@ impl Footswitch {
         cx: &mut Context,
         params: L,
         params_to_param: FMap,
+        style: FootswitchStyle,
     ) -> Handle<'_, Self>
     where
         L: Lens<Target = Params> + Clone,
@@ -500,6 +651,7 @@ impl Footswitch {
             ParamWidgetBase::make_lens(params, params_to_param, |p| p.modulated_normalized_value());
         Self {
             param_base: ParamWidgetBase::new(cx, params, params_to_param),
+            style,
         }
         .build(cx, |_| {})
         .bind(value_lens, |mut handle, _| handle.needs_redraw())
@@ -526,95 +678,315 @@ impl View for Footswitch {
 
     fn draw(&self, cx: &mut DrawContext, canvas: &mut Canvas) {
         let b = cx.bounds();
-        let size = b.w.min(b.h);
-        let (x, y) = (b.x + b.w * 0.5, b.y + b.h * 0.5);
-        let r = size * 0.5;
-        let pressed = self.param_base.modulated_normalized_value() < 0.5;
+        if b.w < 6.0 || b.h < 6.0 {
+            return;
+        }
+        let active = self.param_base.modulated_normalized_value() >= 0.5;
         let hovered = mouse_inside(cx, &b);
 
-        // Recessed well.
-        let mut well = vg::Path::new();
-        well.circle(x, y, r);
-        canvas.fill_path(
-            &well,
-            &vg::Paint::linear_gradient(
-                x,
-                y - r,
-                x,
-                y + r,
-                vg::Color::rgb(8, 8, 10),
-                vg::Color::rgb(70, 72, 80),
-            ),
-        );
-        // Hex nut.
-        let nut_r = r * 0.9;
-        let mut nut = vg::Path::new();
-        for i in 0..6 {
-            let a = i as f32 / 6.0 * 2.0 * PI + PI / 6.0;
-            let (px, py) = (x + a.cos() * nut_r, y + a.sin() * nut_r);
-            if i == 0 {
-                nut.move_to(px, py);
-            } else {
-                nut.line_to(px, py);
+        match self.style {
+            FootswitchStyle::Chrome3Pdt => draw_footswitch_chrome(canvas, b, !active, hovered),
+            FootswitchStyle::RectangularPad => {
+                draw_footswitch_rectangular_pad(canvas, b, active, hovered)
             }
+            FootswitchStyle::BossTreadle => {
+                draw_footswitch_boss_treadle(canvas, b, active, hovered)
+            }
+            FootswitchStyle::VintagePad => draw_footswitch_vintage_pad(canvas, b, active, hovered),
         }
-        nut.close();
-        canvas.fill_path(
-            &nut,
-            &vg::Paint::linear_gradient_stops(
-                x - nut_r,
-                y - nut_r,
-                x + nut_r,
-                y + nut_r,
-                [
-                    (0.0, vg::Color::rgb(210, 213, 220)),
-                    (0.5, vg::Color::rgb(120, 124, 134)),
-                    (1.0, vg::Color::rgb(190, 193, 200)),
-                ],
-            ),
-        );
-        // Stomp cap.
-        let lift = if pressed { r * 0.04 } else { -r * 0.04 };
-        let cap_r = r * 0.66;
-        let mut cap = vg::Path::new();
-        cap.circle(x, y + lift, cap_r);
-        canvas.fill_path(
-            &cap,
-            &vg::Paint::radial_gradient_stops(
-                x - cap_r * 0.3,
-                y + lift - cap_r * 0.35,
-                0.0,
-                cap_r * 1.4,
-                [
-                    (0.0, vg::Color::rgb(250, 250, 252)),
-                    (0.4, vg::Color::rgb(168, 172, 182)),
-                    (1.0, vg::Color::rgb(70, 72, 80)),
-                ],
-            ),
-        );
-        let mut rim = vg::Paint::color(vg::Color::rgba(0, 0, 0, if hovered { 60 } else { 130 }));
-        rim.set_line_width(1.0);
-        canvas.stroke_path(&cap, &rim);
-        let mut ring = vg::Path::new();
-        ring.circle(x, y + lift, cap_r * 0.55);
-        let mut ring_paint = vg::Paint::color(vg::Color::rgba(255, 255, 255, 60));
-        ring_paint.set_line_width(1.0);
-        canvas.stroke_path(&ring, &ring_paint);
     }
 }
 
+fn draw_footswitch_chrome(canvas: &mut Canvas, b: BoundingBox, pressed: bool, hovered: bool) {
+    let size = b.w.min(b.h);
+    let (x, y) = (b.x + b.w * 0.5, b.y + b.h * 0.5);
+    let r = size * 0.48;
+
+    // Flat washer.
+    let mut washer = vg::Path::new();
+    washer.circle(x, y, r);
+    canvas.fill_path(
+        &washer,
+        &vg::Paint::linear_gradient(
+            x,
+            y - r,
+            x,
+            y + r,
+            vg::Color::rgb(218, 222, 230),
+            vg::Color::rgb(96, 100, 110),
+        ),
+    );
+
+    // Hex nut.
+    let nut_r = r * 0.84;
+    let mut nut = vg::Path::new();
+    for i in 0..6 {
+        let a = i as f32 / 6.0 * TAU + PI / 6.0;
+        let (px, py) = (x + a.cos() * nut_r, y + a.sin() * nut_r);
+        if i == 0 {
+            nut.move_to(px, py);
+        } else {
+            nut.line_to(px, py);
+        }
+    }
+    nut.close();
+    canvas.fill_path(
+        &nut,
+        &vg::Paint::linear_gradient_stops(
+            x - nut_r,
+            y - nut_r,
+            x + nut_r,
+            y + nut_r,
+            [
+                (0.0, vg::Color::rgb(232, 236, 242)),
+                (0.5, vg::Color::rgb(122, 126, 138)),
+                (1.0, vg::Color::rgb(206, 210, 218)),
+            ],
+        ),
+    );
+
+    // Chrome domed plunger.
+    let lift = if pressed { r * 0.05 } else { -r * 0.04 };
+    let cap_r = r * 0.58;
+    let mut cap = vg::Path::new();
+    cap.circle(x, y + lift, cap_r);
+    canvas.fill_path(
+        &cap,
+        &vg::Paint::radial_gradient_stops(
+            x - cap_r * 0.3,
+            y + lift - cap_r * 0.35,
+            0.0,
+            cap_r * 1.4,
+            [
+                (0.0, vg::Color::rgb(252, 252, 255)),
+                (0.45, vg::Color::rgb(174, 178, 190)),
+                (1.0, vg::Color::rgb(72, 75, 84)),
+            ],
+        ),
+    );
+    let mut rim = vg::Paint::color(vg::Color::rgba(0, 0, 0, if hovered { 55 } else { 135 }));
+    rim.set_line_width(1.1);
+    canvas.stroke_path(&cap, &rim);
+}
+
+/// Iconic TS-808/TS9 wide rectangular black rubber stomp pad in a brushed silver bezel.
+fn draw_footswitch_rectangular_pad(
+    canvas: &mut Canvas,
+    b: BoundingBox,
+    active: bool,
+    hovered: bool,
+) {
+    let shift = if active { 0.0 } else { 1.2 };
+
+    // Outer metallic recess frame.
+    let mut frame = vg::Path::new();
+    frame.rounded_rect(b.x, b.y, b.w, b.h, 6.0);
+    canvas.fill_path(
+        &frame,
+        &vg::Paint::linear_gradient(
+            b.x,
+            b.y,
+            b.x,
+            b.y + b.h,
+            vg::Color::rgb(184, 190, 196),
+            vg::Color::rgb(72, 78, 84),
+        ),
+    );
+
+    // Inner dark rubber pad.
+    let pad_inset = 5.0;
+    let mut pad = vg::Path::new();
+    pad.rounded_rect(
+        b.x + pad_inset,
+        b.y + pad_inset + shift,
+        b.w - pad_inset * 2.0,
+        b.h - pad_inset * 2.0 - shift,
+        4.0,
+    );
+    canvas.fill_path(
+        &pad,
+        &vg::Paint::linear_gradient(
+            b.x,
+            b.y + pad_inset,
+            b.x,
+            b.y + b.h - pad_inset,
+            vg::Color::rgb(46, 48, 54),
+            vg::Color::rgb(18, 19, 23),
+        ),
+    );
+
+    // Horizontal grip ribs across the rubber pad.
+    let mut ribs = vg::Path::new();
+    let rib_count = 6;
+    let top_y = b.y + pad_inset + 6.0 + shift;
+    let span = (b.h - pad_inset * 2.0 - 12.0).max(4.0);
+    for i in 0..rib_count {
+        let ry = top_y + i as f32 * (span / (rib_count - 1) as f32);
+        ribs.move_to(b.x + pad_inset + 7.0, ry);
+        ribs.line_to(b.x + b.w - pad_inset - 7.0, ry);
+    }
+    let mut rp = vg::Paint::color(vg::Color::rgba(
+        255,
+        255,
+        255,
+        if hovered { 55 } else { 32 },
+    ));
+    rp.set_line_width(1.6);
+    rp.set_line_cap(vg::LineCap::Round);
+    canvas.stroke_path(&ribs, &rp);
+}
+
+/// Iconic Boss hinged black rubber treadle pad with raised ribs and bottom silver thumbscrew.
+fn draw_footswitch_boss_treadle(canvas: &mut Canvas, b: BoundingBox, active: bool, hovered: bool) {
+    let shift = if active { 0.0 } else { 1.4 };
+    let pad_h = b.h - 10.0;
+
+    // Hinged metallic treadle base shadow.
+    let mut base = vg::Path::new();
+    base.rounded_rect(b.x, b.y + shift, b.w, pad_h, 6.0);
+    canvas.fill_path(&base, &vg::Paint::color(vg::Color::rgb(12, 13, 16)));
+
+    // Matte black rubber tread pad.
+    let mut rubber = vg::Path::new();
+    rubber.rounded_rect(b.x + 2.5, b.y + 2.5 + shift, b.w - 5.0, pad_h - 5.0, 4.5);
+    canvas.fill_path(
+        &rubber,
+        &vg::Paint::linear_gradient(
+            b.x,
+            b.y,
+            b.x,
+            b.y + pad_h,
+            vg::Color::rgb(42, 44, 50),
+            vg::Color::rgb(20, 21, 25),
+        ),
+    );
+
+    // Top & bottom rubber tread bars (leaving a smooth center band for the stamped label).
+    let mut ribs = vg::Path::new();
+    for ry in [
+        b.y + 8.0 + shift,
+        b.y + 13.5 + shift,
+        b.y + pad_h - 14.5 + shift,
+        b.y + pad_h - 9.0 + shift,
+    ] {
+        ribs.move_to(b.x + 12.0, ry);
+        ribs.line_to(b.x + b.w - 12.0, ry);
+    }
+    let mut rp = vg::Paint::color(vg::Color::rgba(
+        255,
+        255,
+        255,
+        if hovered { 52 } else { 28 },
+    ));
+    rp.set_line_width(2.0);
+    rp.set_line_cap(vg::LineCap::Round);
+    canvas.stroke_path(&ribs, &rp);
+
+    // Center recessed matte badge stripe.
+    let mut badge = vg::Path::new();
+    badge.rounded_rect(
+        b.x + 14.0,
+        b.y + 20.0 + shift,
+        b.w - 28.0,
+        (pad_h - 40.0).max(12.0),
+        3.0,
+    );
+    canvas.fill_path(&badge, &vg::Paint::color(vg::Color::rgb(16, 17, 20)));
+    let mut bp = vg::Paint::color(vg::Color::rgba(
+        255,
+        255,
+        255,
+        if hovered { 48 } else { 24 },
+    ));
+    bp.set_line_width(1.0);
+    canvas.stroke_path(&badge, &bp);
+
+    // Iconic knurled silver thumbscrew at the bottom center.
+    let sx = b.x + b.w * 0.5;
+    let sy = b.y + b.h - 4.5;
+    let mut screw = vg::Path::new();
+    screw.circle(sx, sy, 5.2);
+    canvas.fill_path(
+        &screw,
+        &vg::Paint::radial_gradient(
+            sx - 1.5,
+            sy - 1.5,
+            0.0,
+            6.5,
+            vg::Color::rgb(236, 238, 244),
+            vg::Color::rgb(82, 86, 96),
+        ),
+    );
+    let mut rim = vg::Paint::color(vg::Color::rgba(0, 0, 0, 150));
+    rim.set_line_width(1.0);
+    canvas.stroke_path(&screw, &rim);
+}
+
+/// Vintage CE-1 heavy-duty recessed rubber stomp pad with brushed aluminum bezel.
+fn draw_footswitch_vintage_pad(canvas: &mut Canvas, b: BoundingBox, active: bool, hovered: bool) {
+    let shift = if active { 0.0 } else { 1.2 };
+    let mut bezel = vg::Path::new();
+    bezel.rounded_rect(b.x, b.y, b.w, b.h, 7.0);
+    canvas.fill_path(
+        &bezel,
+        &vg::Paint::linear_gradient(
+            b.x,
+            b.y,
+            b.x,
+            b.y + b.h,
+            vg::Color::rgb(206, 214, 226),
+            vg::Color::rgb(88, 96, 112),
+        ),
+    );
+    let mut pad = vg::Path::new();
+    pad.rounded_rect(
+        b.x + 5.0,
+        b.y + 5.0 + shift,
+        b.w - 10.0,
+        b.h - 10.0 - shift,
+        4.5,
+    );
+    canvas.fill_path(
+        &pad,
+        &vg::Paint::linear_gradient(
+            b.x,
+            b.y + 5.0,
+            b.x,
+            b.y + b.h - 5.0,
+            vg::Color::rgb(36, 42, 56),
+            vg::Color::rgb(14, 17, 24),
+        ),
+    );
+    let mut ribs = vg::Path::new();
+    for i in 0..5 {
+        let ry = b.y + 11.0 + shift + i as f32 * ((b.h - 22.0).max(4.0) / 4.0);
+        ribs.move_to(b.x + 12.0, ry);
+        ribs.line_to(b.x + b.w - 12.0, ry);
+    }
+    let mut rp = vg::Paint::color(vg::Color::rgba(
+        255,
+        255,
+        255,
+        if hovered { 58 } else { 32 },
+    ));
+    rp.set_line_width(1.6);
+    canvas.stroke_path(&ribs, &rp);
+}
+
 // ---------------------------------------------------------------------------------------------
-// Pedal plate and dimming overlay
+// Pedal plate (hardware enclosure) and dimming overlay
 // ---------------------------------------------------------------------------------------------
 
-/// The painted enclosure of a pedal: gradient paint, bevel, screws and an engraved label plate.
+/// The painted hardware enclosure of a pedal, rendered to match its real-world inspiration
+/// without any brand logo.
 pub struct Plate {
     palette: Palette,
+    style: EnclosureStyle,
 }
 
 impl Plate {
-    pub fn new(cx: &mut Context, palette: Palette) -> Handle<'_, Self> {
-        Self { palette }.build(cx, |_| {}).hoverable(false)
+    pub fn new(cx: &mut Context, palette: Palette, style: EnclosureStyle) -> Handle<'_, Self> {
+        Self { palette, style }.build(cx, |_| {}).hoverable(false)
     }
 }
 
@@ -626,24 +998,28 @@ impl View for Plate {
     fn draw(&self, cx: &mut DrawContext, canvas: &mut Canvas) {
         let b = cx.bounds();
         let p = &self.palette;
-        let radius = 14.0;
+        let radius = match self.style {
+            EnclosureStyle::MxrCompact => 9.0,
+            EnclosureStyle::BossCompact => 11.0,
+            _ => 12.0,
+        };
 
-        // Ground shadow.
+        // Ground shadow onto the velcro rails.
         let shadow = vg::Paint::box_gradient(
-            b.x,
-            b.y + 6.0,
+            b.x + 2.0,
+            b.y + 8.0,
             b.w,
             b.h,
             radius,
-            22.0,
-            vg::Color::rgba(0, 0, 0, 170),
+            20.0,
+            vg::Color::rgba(0, 0, 0, 195),
             vg::Color::rgba(0, 0, 0, 0),
         );
         let mut sp = vg::Path::new();
-        sp.rect(b.x - 30.0, b.y - 24.0, b.w + 60.0, b.h + 70.0);
+        sp.rect(b.x - 24.0, b.y - 16.0, b.w + 52.0, b.h + 56.0);
         canvas.fill_path(&sp, &shadow);
 
-        // Body.
+        // Main painted cast-aluminum enclosure body.
         let mut body = vg::Path::new();
         body.rounded_rect(b.x, b.y, b.w, b.h, radius);
         canvas.fill_path(
@@ -655,16 +1031,16 @@ impl View for Plate {
                 b.y + b.h,
                 [
                     (0.0, rgb(p.top)),
-                    (0.55, rgb(mix(p.top, p.bottom, 0.6))),
+                    (0.55, rgb(mix(p.top, p.bottom, 0.55))),
                     (1.0, rgb(p.bottom)),
                 ],
             ),
         );
 
-        // Fine speckled-paint texture: cheap deterministic dots.
+        // Subtle powder-coat metallic speckle texture.
         let mut dots = vg::Path::new();
         let mut seed: u32 = 0x9E37_79B9;
-        for _ in 0..90 {
+        for _ in 0..85 {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             let fx = (seed >> 8) as f32 / (1u32 << 24) as f32;
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -676,9 +1052,98 @@ impl View for Plate {
                 1.0,
             );
         }
-        canvas.fill_path(&dots, &vg::Paint::color(vg::Color::rgba(255, 255, 255, 22)));
+        canvas.fill_path(&dots, &vg::Paint::color(vg::Color::rgba(255, 255, 255, 20)));
 
-        // Bevel: bright top edge, dark bottom edge.
+        // Style-specific authentic hardware details.
+        match self.style {
+            EnclosureStyle::TubeOverdrive => {
+                // Iconic dark charcoal horizontal nameplate band across the middle of the TS body.
+                let band_y = b.y + b.h * 0.54;
+                let mut band = vg::Path::new();
+                band.rounded_rect(b.x + 12.0, band_y, b.w - 24.0, 26.0, 3.0);
+                canvas.fill_path(&band, &vg::Paint::color(vg::Color::rgba(14, 24, 18, 175)));
+                let mut hi = vg::Paint::color(vg::Color::rgba(255, 255, 255, 45));
+                hi.set_line_width(1.0);
+                canvas.stroke_path(&band, &hi);
+            }
+            EnclosureStyle::BossCompact => {
+                // Stepped upper recessed control deck (classic Boss 2-tier silhouette).
+                let deck_h = b.h * 0.50;
+                let mut deck = vg::Path::new();
+                deck.rounded_rect(b.x + 8.0, b.y + 30.0, b.w - 16.0, deck_h - 18.0, 6.0);
+                canvas.fill_path(&deck, &vg::Paint::color(vg::Color::rgba(0, 0, 0, 26)));
+                let mut deck_line = vg::Paint::color(vg::Color::rgba(0, 0, 0, 75));
+                deck_line.set_line_width(1.2);
+                canvas.stroke_path(&deck, &deck_line);
+
+                // Horizontal step ridge separating control deck from lower hinged treadle.
+                let ridge_y = b.y + deck_h + 15.0;
+                let mut ridge = vg::Path::new();
+                ridge.move_to(b.x + 6.0, ridge_y);
+                ridge.line_to(b.x + b.w - 6.0, ridge_y);
+                let mut rp = vg::Paint::color(vg::Color::rgba(255, 255, 255, 65));
+                rp.set_line_width(1.5);
+                canvas.stroke_path(&ridge, &rp);
+            }
+            EnclosureStyle::VintageChorus => {
+                // Brushed silver-blue upper faceplate with vintage double pinstripes.
+                let mut face = vg::Path::new();
+                face.rounded_rect(b.x + 9.0, b.y + 30.0, b.w - 18.0, b.h * 0.50, 6.0);
+                canvas.fill_path(&face, &vg::Paint::color(vg::Color::rgba(220, 232, 255, 22)));
+                let mut fp = vg::Paint::color(vg::Color::rgba(255, 255, 255, 68));
+                fp.set_line_width(1.1);
+                canvas.stroke_path(&face, &fp);
+            }
+            EnclosureStyle::MxrCompact => {
+                // Clean minimalist dark printed perimeter frame (Phase 90 classic graphic).
+                let mut frame = vg::Path::new();
+                frame.rounded_rect(b.x + 9.0, b.y + 9.0, b.w - 18.0, b.h - 18.0, 5.0);
+                let mut fp = vg::Paint::color(vg::Color::rgba(24, 14, 6, 130));
+                fp.set_line_width(1.6);
+                canvas.stroke_path(&frame, &fp);
+            }
+            EnclosureStyle::BoutiqueCab => {
+                // Woven speaker grill cloth band across the lower section + warm brass pinstripe.
+                let grill_y = b.y + b.h - 86.0;
+                let grill_h = 74.0;
+                let mut grill = vg::Path::new();
+                grill.rounded_rect(b.x + 10.0, grill_y, b.w - 20.0, grill_h, 6.0);
+                canvas.fill_path(&grill, &vg::Paint::color(vg::Color::rgb(18, 19, 23)));
+
+                // Cross-hatch speaker cloth weave.
+                let mut weave = vg::Path::new();
+                let mut x = b.x + 14.0;
+                while x < b.x + b.w - 14.0 {
+                    weave.move_to(x, grill_y + 3.0);
+                    weave.line_to(x, grill_y + grill_h - 3.0);
+                    x += 5.0;
+                }
+                let mut y = grill_y + 4.0;
+                while y < grill_y + grill_h - 3.0 {
+                    weave.move_to(b.x + 14.0, y);
+                    weave.line_to(b.x + b.w - 14.0, y);
+                    y += 5.0;
+                }
+                let mut wp = vg::Paint::color(vg::Color::rgba(205, 175, 118, 28));
+                wp.set_line_width(1.0);
+                canvas.stroke_path(&weave, &wp);
+
+                // Warm brass pinstripe above grill cloth.
+                let mut brass = vg::Path::new();
+                brass.move_to(b.x + 12.0, grill_y - 3.0);
+                brass.line_to(b.x + b.w - 12.0, grill_y - 3.0);
+                let mut bp = vg::Paint::color(vg::Color::rgba(232, 184, 88, 165));
+                bp.set_line_width(1.4);
+                canvas.stroke_path(&brass, &bp);
+            }
+        }
+
+        // Top 9V DC barrel jack collar centered on top edge.
+        let mut dc = vg::Path::new();
+        dc.rounded_rect(b.x + b.w * 0.5 - 6.0, b.y - 1.0, 12.0, 4.0, 1.5);
+        canvas.fill_path(&dc, &vg::Paint::color(vg::Color::rgb(18, 19, 23)));
+
+        // Cast bevel highlight: bright top edge, dark bottom edge.
         let mut edge = vg::Path::new();
         edge.rounded_rect(b.x + 0.5, b.y + 0.5, b.w - 1.0, b.h - 1.0, radius);
         let mut edge_paint = vg::Paint::linear_gradient(
@@ -686,57 +1151,15 @@ impl View for Plate {
             b.y,
             b.x,
             b.y + b.h,
-            vg::Color::rgba(255, 255, 255, 110),
-            vg::Color::rgba(0, 0, 0, 150),
+            vg::Color::rgba(255, 255, 255, 115),
+            vg::Color::rgba(0, 0, 0, 160),
         );
         edge_paint.set_line_width(1.5);
         canvas.stroke_path(&edge, &edge_paint);
-
-        // Engraved inner panel.
-        let inset = 10.0;
-        let mut panel = vg::Path::new();
-        panel.rounded_rect(
-            b.x + inset,
-            b.y + inset,
-            b.w - inset * 2.0,
-            b.h - inset * 2.0,
-            9.0,
-        );
-        let mut panel_paint = vg::Paint::color(vg::Color::rgba(0, 0, 0, 38));
-        panel_paint.set_line_width(1.0);
-        canvas.stroke_path(&panel, &panel_paint);
-
-        // Screws.
-        for (sx, sy) in [
-            (b.x + 15.0, b.y + 15.0),
-            (b.x + b.w - 15.0, b.y + 15.0),
-            (b.x + 15.0, b.y + b.h - 15.0),
-            (b.x + b.w - 15.0, b.y + b.h - 15.0),
-        ] {
-            let mut screw = vg::Path::new();
-            screw.circle(sx, sy, 4.0);
-            canvas.fill_path(
-                &screw,
-                &vg::Paint::linear_gradient(
-                    sx - 3.0,
-                    sy - 3.0,
-                    sx + 3.0,
-                    sy + 3.0,
-                    vg::Color::rgb(210, 212, 218),
-                    vg::Color::rgb(70, 72, 80),
-                ),
-            );
-            let mut slot = vg::Path::new();
-            slot.move_to(sx - 2.5, sy + 1.0);
-            slot.line_to(sx + 2.5, sy - 1.0);
-            let mut slot_paint = vg::Paint::color(vg::Color::rgba(0, 0, 0, 170));
-            slot_paint.set_line_width(1.0);
-            canvas.stroke_path(&slot, &slot_paint);
-        }
     }
 }
 
-/// A translucent overlay that darkens a pedal while it is bypassed.
+/// A translucent overlay that subtly darkens a pedal while it is bypassed.
 pub struct Dim<L: Lens<Target = bool>> {
     bypassed: L,
 }
@@ -761,8 +1184,106 @@ impl<L: Lens<Target = bool>> View for Dim<L> {
         }
         let b = cx.bounds();
         let mut path = vg::Path::new();
-        path.rounded_rect(b.x, b.y, b.w, b.h, 14.0);
-        canvas.fill_path(&path, &vg::Paint::color(vg::Color::rgba(8, 9, 12, 128)));
+        path.rounded_rect(b.x, b.y, b.w, b.h, 12.0);
+        canvas.fill_path(&path, &vg::Paint::color(vg::Color::rgba(6, 7, 10, 96)));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Drag grip handle (for drag-and-drop pedal reordering)
+// ---------------------------------------------------------------------------------------------
+
+type DragPointCb = Box<dyn Fn(&mut EventContext, f32, f32)>;
+
+/// A compact 6-dot tactile grip handle that initiates pointer-captured drag-and-drop reordering.
+pub struct DragGrip {
+    dragging: bool,
+    on_begin: Box<dyn Fn(&mut EventContext)>,
+    on_move: DragPointCb,
+    on_end: DragPointCb,
+    light_ink: bool,
+}
+
+impl DragGrip {
+    pub fn new(
+        cx: &mut Context,
+        light_ink: bool,
+        on_begin: impl Fn(&mut EventContext) + 'static,
+        on_move: impl Fn(&mut EventContext, f32, f32) + 'static,
+        on_end: impl Fn(&mut EventContext, f32, f32) + 'static,
+    ) -> Handle<'_, Self> {
+        Self {
+            dragging: false,
+            on_begin: Box::new(on_begin),
+            on_move: Box::new(on_move),
+            on_end: Box::new(on_end),
+            light_ink,
+        }
+        .build(cx, |_| {})
+    }
+}
+
+impl View for DragGrip {
+    fn element(&self) -> Option<&'static str> {
+        Some("drag-grip")
+    }
+
+    fn event(&mut self, cx: &mut EventContext, event: &mut Event) {
+        event.map(|window_event, meta| match window_event {
+            WindowEvent::MouseDown(MouseButton::Left) => {
+                self.dragging = true;
+                cx.capture();
+                (self.on_begin)(cx);
+                meta.consume();
+            }
+            WindowEvent::MouseMove(x, y) if self.dragging => {
+                (self.on_move)(cx, *x, *y);
+                meta.consume();
+            }
+            WindowEvent::MouseUp(MouseButton::Left) if self.dragging => {
+                self.dragging = false;
+                cx.release();
+                let m = cx.mouse();
+                (self.on_end)(cx, m.cursorx, m.cursory);
+                meta.consume();
+            }
+            _ => {}
+        });
+    }
+
+    fn draw(&self, cx: &mut DrawContext, canvas: &mut Canvas) {
+        let b = cx.bounds();
+        let hovered = mouse_inside(cx, &b) || self.dragging;
+        let alpha = if self.dragging {
+            235
+        } else if hovered {
+            185
+        } else {
+            105
+        };
+        let col = if self.light_ink {
+            vg::Color::rgba(255, 255, 255, alpha)
+        } else {
+            vg::Color::rgba(28, 20, 8, alpha)
+        };
+
+        // Subtle pill background on hover/drag.
+        if hovered {
+            let mut bg = vg::Path::new();
+            bg.rounded_rect(b.x, b.y, b.w, b.h, 4.0);
+            canvas.fill_path(&bg, &vg::Paint::color(vg::Color::rgba(0, 0, 0, 48)));
+        }
+
+        // 2x3 grip dot matrix.
+        let cxp = b.x + b.w * 0.5;
+        let cyp = b.y + b.h * 0.5;
+        let mut dots = vg::Path::new();
+        for row in [-1.0f32, 0.0, 1.0] {
+            for col_off in [-1.0f32, 1.0] {
+                dots.circle(cxp + col_off * 2.6, cyp + row * 3.8, 1.15);
+            }
+        }
+        canvas.fill_path(&dots, &vg::Paint::color(col));
     }
 }
 
@@ -808,7 +1329,6 @@ impl<R: Lens<Target = f32>, P: Lens<Target = f32>> View for LevelMeter<R, P> {
         let rms = meter_fraction(self.rms_db.get(cx));
         let peak = meter_fraction(self.peak_db.get(cx));
 
-        // Well.
         let mut well = vg::Path::new();
         well.rounded_rect(b.x, b.y, b.w, b.h, 4.0);
         canvas.fill_path(&well, &vg::Paint::color(vg::Color::rgb(7, 8, 10)));
@@ -922,7 +1442,7 @@ impl View for Logo {
 // Backdrop
 // ---------------------------------------------------------------------------------------------
 
-/// The window background: a dark brushed-metal gradient with a soft vignette.
+/// The window background: dark studio stage floor with a warm overhead spotlight vignette.
 pub struct Backdrop;
 
 impl Backdrop {
@@ -947,32 +1467,21 @@ impl View for Backdrop {
                 b.y,
                 b.x,
                 b.y + b.h,
-                vg::Color::rgb(27, 29, 36),
-                vg::Color::rgb(11, 12, 15),
+                vg::Color::rgb(23, 24, 29),
+                vg::Color::rgb(10, 11, 14),
             ),
         );
         canvas.fill_path(
             &full,
             &vg::Paint::radial_gradient(
                 b.x + b.w * 0.5,
-                b.y + b.h * 0.42,
-                b.h * 0.2,
-                b.w * 0.75,
-                vg::Color::rgba(70, 78, 100, 46),
-                vg::Color::rgba(0, 0, 0, 120),
+                b.y + b.h * 0.45,
+                b.h * 0.15,
+                b.w * 0.72,
+                vg::Color::rgba(92, 82, 68, 34),
+                vg::Color::rgba(0, 0, 0, 135),
             ),
         );
-        // Fine horizontal brushing.
-        let mut lines = vg::Path::new();
-        let mut y = b.y;
-        while y < b.y + b.h {
-            lines.move_to(b.x, y);
-            lines.line_to(b.x + b.w, y);
-            y += 3.0;
-        }
-        let mut paint = vg::Paint::color(vg::Color::rgba(255, 255, 255, 5));
-        paint.set_line_width(1.0);
-        canvas.stroke_path(&lines, &paint);
     }
 }
 

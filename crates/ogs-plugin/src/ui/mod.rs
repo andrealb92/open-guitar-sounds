@@ -1,5 +1,6 @@
-//! Editor look and feel: theme data, custom-drawn widgets and the style sheet.
+//! Editor look and feel: theme data, pedalboard canvas, custom-drawn widgets and the style sheet.
 
+pub mod board_canvas;
 pub mod theme;
 pub mod widgets;
 

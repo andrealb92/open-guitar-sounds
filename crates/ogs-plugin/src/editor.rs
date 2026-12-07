@@ -3,6 +3,7 @@ use nih_plug_vizia::vizia::prelude::*;
 use nih_plug_vizia::widgets::param_base::ParamWidgetBase;
 use nih_plug_vizia::widgets::*;
 use nih_plug_vizia::{assets, create_vizia_editor, ViziaState, ViziaTheming};
+use parking_lot::Mutex;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,14 +12,26 @@ use crate::i18n::{tr, Lang};
 use crate::params::OgsParams;
 use crate::test_signal::{decode_wav, Source, PATTERNS};
 use crate::ui;
-use crate::ui::theme::{CAB_DESCRIPTION, IO_ACCENT, PEDALS};
+use crate::ui::board_canvas::{
+    slot_at_scaled_point, DeckVisualState, JackSocket, PedalboardDeck, PowerSupplyPlate,
+    PsuVisualState, DECK_H, DECK_PAD_X, DECK_PAD_Y, DECK_W, PEDAL_COL_GAP, PEDAL_H, PEDAL_ROW_GAP,
+    PEDAL_W,
+};
+use crate::ui::theme::{
+    CableJacket, CableRouting, FootswitchStyle, KnobStyle, CAB_DESCRIPTION, IO_ACCENT, PEDALS,
+    PSU_MAX_MA,
+};
 use crate::ui::widgets::{
-    meter_fraction, Backdrop, Dim, Footswitch, Knob, Led, LevelMeter, Logo, Plate, METER_MIN_DB,
+    meter_fraction, Backdrop, Dim, DragGrip, Footswitch, Knob, Led, LevelMeter, Logo, Plate,
+    METER_MIN_DB,
 };
 use crate::SharedState;
 use ogs_core::board::{index_to_order7, order7_to_index, Board};
 use ogs_core::preset::BoardPreset;
 use ogs_core::{NameMode, PEDAL_KINDS};
+
+/// Standby current draw (mA) of the board's input/output patchbay buffers.
+const BUFFER_STANDBY_MA: u16 = 20;
 
 #[derive(Lens, Clone)]
 pub struct Data {
@@ -48,6 +61,18 @@ pub struct Data {
     test_playing: bool,
     /// Localized name of the selected test source.
     test_label: String,
+    /// Cable management routing mode (Tidy under-board, Studio top-routed, or Off).
+    cable_routing: CableRouting,
+    /// Visual cable jacket color/style.
+    cable_jacket: CableJacket,
+    /// Whether the 9V DC power harness from the isolated PSU is shown.
+    show_dc_cables: bool,
+    /// Chain slot currently being dragged (`0..7`), if any.
+    dragging_from: Option<usize>,
+    /// Chain slot currently hovered during a drag (`0..7`), if any.
+    drag_hover_slot: Option<usize>,
+    /// Rendered bounds of the pedalboard deck for DPI-independent drag hit-testing.
+    deck_bounds: Arc<Mutex<(f32, f32, f32, f32)>>,
 }
 
 #[derive(Clone, Debug)]
@@ -148,6 +173,13 @@ pub enum UiMsg {
     LoadPreset,
     MovePedalLeft(usize),
     MovePedalRight(usize),
+    BeginDragPedal(usize),
+    UpdateDragCursor(f32, f32),
+    EndDragPedal(f32, f32),
+    ResetOrder,
+    SetCableRouting(u8),
+    CycleCableJacket,
+    ToggleDcCables,
     MidiLearnPrev,
     MidiLearnNext,
     MidiLearnArm,
@@ -158,10 +190,13 @@ pub enum UiMsg {
     TestPrev,
     TestNext,
     TestLoadWav,
+    ZoomOut,
+    ZoomReset,
+    ZoomIn,
 }
 
 impl Model for Data {
-    fn event(&mut self, _cx: &mut EventContext, event: &mut Event) {
+    fn event(&mut self, cx: &mut EventContext, event: &mut Event) {
         event.map(|msg: &UiMsg, _| match msg {
             UiMsg::Tick => {
                 let lang = self.params.language.value();
@@ -172,8 +207,6 @@ impl Model for Data {
                     self.status =
                         tr(lang, "language_changed").replace("{lang}", Lang::from_i32(lang).name());
                 }
-                // The audio thread clears the learn target once a CC is bound. Never block the
-                // UI on the map: if the audio thread holds it, keep the previous state.
                 if let Some(map) = self.shared.midi_map.try_lock() {
                     let armed = map.learn_target.is_some();
                     drop(map);
@@ -210,6 +243,48 @@ impl Model for Data {
             UiMsg::MovePedalRight(i) => {
                 self.selected_slot = (*i).min(6);
                 move_selected(self, 1);
+            }
+            UiMsg::BeginDragPedal(slot) => {
+                let slot = (*slot).min(6);
+                self.dragging_from = Some(slot);
+                self.drag_hover_slot = Some(slot);
+            }
+            UiMsg::UpdateDragCursor(x, y) => {
+                if self.dragging_from.is_some() {
+                    let bounds = *self.deck_bounds.lock();
+                    self.drag_hover_slot = slot_at_scaled_point(bounds, *x, *y);
+                }
+            }
+            UiMsg::EndDragPedal(x, y) => {
+                if let Some(from) = self.dragging_from.take() {
+                    let bounds = *self.deck_bounds.lock();
+                    let target = slot_at_scaled_point(bounds, *x, *y).or(self.drag_hover_slot);
+                    self.drag_hover_slot = None;
+                    if let Some(to) = target {
+                        if to != from {
+                            move_slot_to(self, from, to);
+                        }
+                    }
+                } else {
+                    self.drag_hover_slot = None;
+                }
+            }
+            UiMsg::ResetOrder => {
+                let setter = ParamSetter::new(self.gui.as_ref());
+                setter.begin_set_parameter(&self.params.chain_order);
+                setter.set_parameter(&self.params.chain_order, 0);
+                setter.end_set_parameter(&self.params.chain_order);
+                let lang = self.params.language.value();
+                self.status = tr(lang, "order_reset").to_string();
+            }
+            UiMsg::SetCableRouting(mode) => {
+                self.cable_routing = CableRouting::from_u8(*mode);
+            }
+            UiMsg::CycleCableJacket => {
+                self.cable_jacket = self.cable_jacket.next();
+            }
+            UiMsg::ToggleDcCables => {
+                self.show_dc_cables = !self.show_dc_cables;
             }
             UiMsg::SavePreset => {
                 let lang = self.params.language.value();
@@ -250,18 +325,12 @@ impl Model for Data {
                                 self.shared.as_ref(),
                             );
                             let mut midi_map = preset.midi_map.clone();
-                            // Keep the audio-thread learning buffer preallocated.
                             midi_map.reserve_capacity();
                             {
-                                // Mark dirty before releasing the lock: the
-                                // audio thread holds it while learning, so the
-                                // flag and the map can never disagree.
                                 let mut guard = self.shared.midi_map.lock();
                                 *guard = midi_map;
                                 self.shared.mark_midi_map_dirty();
                             }
-                            // The loaded map replaces any pending learn: do not report it as
-                            // a completed learn on the next tick.
                             self.learn_armed = false;
                             *self.shared.last_loaded_preset.lock() =
                                 Some(path.display().to_string());
@@ -376,6 +445,17 @@ impl Model for Data {
                     }
                 }
             }
+            UiMsg::ZoomOut => {
+                let next = clamp_scale(cx.user_scale_factor() - 0.1);
+                cx.set_user_scale_factor(next);
+            }
+            UiMsg::ZoomReset => {
+                cx.set_user_scale_factor(DEFAULT_SCALE);
+            }
+            UiMsg::ZoomIn => {
+                let next = clamp_scale(cx.user_scale_factor() + 0.1);
+                cx.set_user_scale_factor(next);
+            }
         });
     }
 }
@@ -460,13 +540,10 @@ fn learn_finished(was_armed: bool, is_armed: bool) -> bool {
     was_armed && !is_armed
 }
 
-/// Highest level the peak readout can show, in dBFS. The meter bar itself clamps at
-/// `METER_MAX_DB`, but the numeric readout keeps reporting overs.
+/// Highest level the peak readout can show, in dBFS.
 const READOUT_MAX_DB: f32 = 24.0;
 
-/// Convert a linear amplitude to dBFS. Silence, NaN and negative values map to -120 dB and
-/// infinite values saturate at `READOUT_MAX_DB`, so the meters can never latch onto a
-/// non-finite level.
+/// Convert a linear amplitude to dBFS.
 fn amp_to_db(v: f32) -> f32 {
     if v.is_nan() || v <= 0.00001 {
         -120.0
@@ -477,14 +554,10 @@ fn amp_to_db(v: f32) -> f32 {
     }
 }
 
-/// Meter fall rate of the RMS bar, in dB per frame (about 33 ms).
 const RMS_FALL_DB: f32 = 1.4;
-/// Meter fall rate of the peak marker once its hold time has elapsed, in dB per frame.
 const PEAK_FALL_DB: f32 = 0.9;
-/// Frames the peak marker is held before it starts to fall (about 1.3 s).
 const PEAK_HOLD_FRAMES: u32 = 40;
 
-/// Instant attack, linear-in-dB release.
 fn fall(current: f32, target: f32, rate: f32) -> f32 {
     if target >= current {
         target
@@ -493,7 +566,6 @@ fn fall(current: f32, target: f32, rate: f32) -> f32 {
     }
 }
 
-/// Peak marker with a hold time, plus the largest peak seen recently for the numeric readout.
 #[derive(Clone, Copy, Debug)]
 pub struct PeakHold {
     db: f32,
@@ -523,7 +595,6 @@ impl PeakHold {
         } else {
             self.db = (self.db - PEAK_FALL_DB).max(sample_db).max(METER_MIN_DB);
         }
-        // The readout keeps the loudest peak for a few seconds.
         if sample_db >= self.max_db || self.max_frames_left == 0 {
             self.max_db = sample_db;
             self.max_frames_left = PEAK_HOLD_FRAMES * 3;
@@ -546,10 +617,47 @@ fn db_text(db: f32) -> String {
     }
 }
 
+/// Pure helper that moves the element at position `from` to position `to`, shifting intervening
+/// elements cleanly while always preserving a valid permutation of `0..7`.
+fn reorder_order7(order: [usize; 7], from: usize, to: usize) -> [usize; 7] {
+    let from = from.min(6);
+    let to = to.min(6);
+    if from == to {
+        return order;
+    }
+    let mut vec = order.to_vec();
+    let item = vec.remove(from);
+    vec.insert(to, item);
+    let mut out = [0usize; 7];
+    out.copy_from_slice(&vec[..7]);
+    out
+}
+
+fn move_slot_to(data: &mut Data, from: usize, to: usize) {
+    let from = from.min(6);
+    let to = to.min(6);
+    if from == to {
+        return;
+    }
+    let cur = index_to_order7(data.params.chain_order.value());
+    let pedal_idx = cur[from];
+    let next = reorder_order7(cur, from, to);
+    let new_idx = order7_to_index(&next);
+    let setter = ParamSetter::new(data.gui.as_ref());
+    setter.begin_set_parameter(&data.params.chain_order);
+    setter.set_parameter(&data.params.chain_order, new_idx);
+    setter.end_set_parameter(&data.params.chain_order);
+    let name = PEDALS.get(pedal_idx).map(|p| p.short).unwrap_or("?");
+    let lang = data.params.language.value();
+    data.status = tr(lang, "moved")
+        .replace("{name}", name)
+        .replace("{from}", &(from + 1).to_string())
+        .replace("{to}", &(to + 1).to_string());
+}
+
 fn move_selected(data: &mut Data, dir: i32) {
     let idx = data.params.chain_order.value();
     let mut order = index_to_order7(idx).to_vec();
-    // selected_slot = canonical pedal index
     let pedal_idx = data.selected_slot.min(6);
     let Some(pos) = order.iter().position(|&x| x == pedal_idx) else {
         return;
@@ -576,6 +684,27 @@ fn move_selected(data: &mut Data, dir: i32) {
         .replace("{to}", &(np + 1).to_string());
 }
 
+/// Active/bypass state per visual chain slot `0..7`.
+fn slot_active_flags(p: &OgsParams) -> [bool; 7] {
+    let order = index_to_order7(p.chain_order.value());
+    let mut out = [false; 7];
+    for (slot, &pedal_idx) in order.iter().enumerate() {
+        out[slot] = on_param(p, pedal_idx).value();
+    }
+    out
+}
+
+/// Total 9V DC current draw in milliamps for engaged pedals plus patchbay buffers.
+fn total_psu_ma(p: &OgsParams) -> u16 {
+    let mut sum = BUFFER_STANDBY_MA;
+    for (idx, spec) in PEDALS.iter().enumerate() {
+        if on_param(p, idx).value() {
+            sum = sum.saturating_add(spec.current_ma);
+        }
+    }
+    sum
+}
+
 fn name_mode_from_param(v: i32) -> NameMode {
     match v {
         0 => NameMode::Generic,
@@ -584,11 +713,6 @@ fn name_mode_from_param(v: i32) -> NameMode {
     }
 }
 
-/// Derive the canonical 7-pedal chain order from a board's slot list.
-///
-/// Each slot maps to its index in `PEDAL_KINDS`. Duplicated or unknown kinds are
-/// skipped, and any remaining slots are filled with the missing canonical indices
-/// in ascending order. The result is always a permutation of `0..7`.
 fn order_from_board(b: &Board) -> [usize; 7] {
     let mut order = [0usize; 7];
     let mut used = [false; 7];
@@ -625,7 +749,6 @@ fn order_from_board(b: &Board) -> [usize; 7] {
 
 fn board_from_params(p: &OgsParams) -> Board {
     let mut board = Board::default();
-    // apply order
     let order = index_to_order7(p.chain_order.value());
     let mut ids = Vec::new();
     for i in order {
@@ -684,7 +807,6 @@ fn board_from_params(p: &OgsParams) -> Board {
         p.ph_on.value(),
         &[("speed", p.ph_speed.value())],
     );
-    // Canonical slot 4 is Digital Delay 3.
     set(
         &mut board,
         4,
@@ -696,7 +818,6 @@ fn board_from_params(p: &OgsParams) -> Board {
             ("hold", if p.dd_hold.value() { 1.0 } else { 0.0 }),
         ],
     );
-    // Canonical slot 5 is Analog Delay 2.
     set(
         &mut board,
         5,
@@ -749,7 +870,6 @@ fn apply_preset_to_params(
     set_float(&setter, &p.input_gain, b.input_gain_db);
     set_float(&setter, &p.output_gain, b.output_gain_db);
 
-    // name mode
     let nm = match preset.name_mode {
         NameMode::Generic => 0,
         NameMode::Inspired => 1,
@@ -757,13 +877,11 @@ fn apply_preset_to_params(
     };
     set_int(&setter, &p.name_mode, nm);
 
-    // order
     let order = order_from_board(b);
     set_int(&setter, &p.chain_order, order7_to_index(&order));
 
     if let Some(s) = b.slot(ogs_core::PedalKind::GreenOverdrive) {
         set_bool(&setter, &p.gd_on, s.enabled);
-        // Old presets carried the Tube Screamer params under "dist".
         set_float(
             &setter,
             &p.gd_drive,
@@ -774,7 +892,6 @@ fn apply_preset_to_params(
     }
     if let Some(s) = b.slot(ogs_core::PedalKind::AmberDistortion) {
         set_bool(&setter, &p.as_on, s.enabled);
-        // Old presets carried the DS-1 params under "drive".
         set_float(
             &setter,
             &p.as_dist,
@@ -816,25 +933,28 @@ fn apply_preset_to_params(
         set_float(&setter, &p.cab_output, s.get("output").unwrap_or(0.5));
     }
 
-    // Parameters are written now, but the wrapper or host may queue the write,
-    // so the audio thread can still see the old values in the current block.
-    // The force flag makes the next sync re-apply everything, and the value
-    // diff picks up the new values on the following block. That is what
-    // guarantees the chain order of a UI preset reaches the board even when its
-    // index equals the current one.
     shared
         .force_param_sync
         .store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Window size in logical pixels.
-const WINDOW_W: u32 = 1320;
-const WINDOW_H: u32 = 790;
-/// Initial uniform scale so the whole editor fits on laptop screens next to the Dock.
-const DEFAULT_SCALE: f64 = 0.86;
-/// Size of one pedal enclosure.
-const PEDAL_W: f32 = 246.0;
-const PEDAL_H: f32 = 284.0;
+const WINDOW_W: u32 = 1360;
+const WINDOW_H: u32 = 840;
+/// Initial uniform scale so the whole pedalboard fits comfortably on laptop screens.
+const DEFAULT_SCALE: f64 = 0.84;
+
+/// Minimum and maximum uniform UI scale factors allowed by the zoom controls.
+const MIN_SCALE: f64 = 0.55;
+const MAX_SCALE: f64 = 1.80;
+
+fn clamp_scale(scale: f64) -> f64 {
+    if scale.is_finite() {
+        scale.clamp(MIN_SCALE, MAX_SCALE)
+    } else {
+        DEFAULT_SCALE
+    }
+}
 
 pub fn default_state() -> Arc<ViziaState> {
     ViziaState::new_with_default_scale_factor(|| (WINDOW_W, WINDOW_H), DEFAULT_SCALE)
@@ -873,6 +993,8 @@ pub fn create(
             .map(|t| learn_label(lang, t))
             .unwrap_or_else(|| "?".to_string());
 
+        let deck_bounds = Arc::new(Mutex::new((0.0, 0.0, DECK_W, DECK_H)));
+
         Data {
             params: params.clone(),
             shared: shared.clone(),
@@ -897,12 +1019,16 @@ pub fn create(
                 Source::from_index(shared.test_source.load(Ordering::Relaxed)),
                 shared.clip_name.lock().as_deref(),
             ),
+            cable_routing: CableRouting::Tidy,
+            cable_jacket: CableJacket::Black,
+            show_dc_cables: true,
+            dragging_from: None,
+            drag_hover_slot: None,
+            deck_bounds: deck_bounds.clone(),
         }
         .build(cx);
         StopTestSignalOnClose(shared.clone()).build(cx);
 
-        // Frame timer: meters refresh every ~33 ms and the slower housekeeping tick every
-        // third frame (~100 ms).
         cx.spawn(|proxy| {
             let mut frame: u32 = 0;
             loop {
@@ -920,57 +1046,72 @@ pub fn create(
         ZStack::new(cx, |cx| {
             Backdrop::new(cx).position_type(PositionType::SelfDirected);
 
-            // Everything that shows text is rebuilt when the language or name mode changes, so
-            // labels can be plain strings instead of per-label lenses.
-            Binding::new(cx, Data::params.map(|p| p.language.value()), |cx, lang| {
-                let lang = lang.get(cx);
-                Binding::new(
-                    cx,
-                    Data::params.map(|p| p.name_mode.value()),
-                    move |cx, mode| {
-                        let mode = name_mode_from_param(mode.get(cx));
-                        VStack::new(cx, |cx| {
-                            header(cx, lang);
-                            chain_strip(cx, lang);
-                            HStack::new(cx, |cx| {
-                                io_strip(
-                                    cx,
-                                    tr(lang, "input_gain"),
-                                    |p| &p.input_gain,
-                                    Data::in_rms_db,
-                                    Data::in_peak_db,
-                                    Data::in_readout,
-                                );
-                                rack(cx, lang, mode);
-                                io_strip(
-                                    cx,
-                                    tr(lang, "output_gain"),
-                                    |p| &p.output_gain,
-                                    Data::out_rms_db,
-                                    Data::out_peak_db,
-                                    Data::out_readout,
-                                );
+            Binding::new(
+                cx,
+                Data::params.map(|p| p.language.value()),
+                move |cx, lang| {
+                    let lang = lang.get(cx);
+                    let deck_bounds = deck_bounds.clone();
+                    Binding::new(
+                        cx,
+                        Data::params.map(|p| p.name_mode.value()),
+                        move |cx, mode| {
+                            let mode = name_mode_from_param(mode.get(cx));
+                            let deck_bounds = deck_bounds.clone();
+                            VStack::new(cx, |cx| {
+                                header(cx, lang);
+                                chain_strip(cx, lang);
+                                HStack::new(cx, |cx| {
+                                    io_patchbay(
+                                        cx,
+                                        tr(lang, "input_gain"),
+                                        |p| &p.input_gain,
+                                        Data::in_rms_db,
+                                        Data::in_peak_db,
+                                        Data::in_readout,
+                                    );
+                                    pedalboard_deck(cx, lang, mode, deck_bounds);
+                                    io_patchbay(
+                                        cx,
+                                        tr(lang, "output_gain"),
+                                        |p| &p.output_gain,
+                                        Data::out_rms_db,
+                                        Data::out_peak_db,
+                                        Data::out_readout,
+                                    );
+                                })
+                                .col_between(Pixels(14.0))
+                                .child_left(Stretch(1.0))
+                                .child_right(Stretch(1.0))
+                                .height(Stretch(1.0));
+                                footer(cx);
                             })
-                            .col_between(Pixels(16.0))
-                            .height(Stretch(1.0));
-                            footer(cx);
-                        })
-                        .child_space(Pixels(20.0))
-                        .row_between(Pixels(14.0));
-                    },
-                );
-            });
+                            .child_space(Pixels(14.0))
+                            .row_between(Pixels(10.0));
+                        },
+                    );
+                },
+            );
+
+            // Must be the last child of the root ZStack so Vizia routes bottom-right corner drags
+            // to the resize handle.
+            ResizeHandle::new(cx)
+                .position_type(PositionType::SelfDirected)
+                .left(Stretch(1.0))
+                .top(Stretch(1.0))
+                .width(Pixels(20.0))
+                .height(Pixels(20.0));
         })
         .class("app");
     })
 }
 
-/// The top bar: brand, preset buttons, pedal naming and language selectors.
+/// The top bar: brand, presets, cable management controls, pedal naming and language selectors.
 fn header(cx: &mut Context, lang: i32) {
     HStack::new(cx, |cx| {
         Logo::new(cx)
-            .width(Pixels(38.0))
-            .height(Pixels(38.0))
+            .width(Pixels(32.0))
+            .height(Pixels(36.0))
             .top(Stretch(1.0))
             .bottom(Stretch(1.0));
         VStack::new(cx, |cx| {
@@ -981,7 +1122,7 @@ fn header(cx: &mut Context, lang: i32) {
         .top(Stretch(1.0))
         .bottom(Stretch(1.0))
         .row_between(Pixels(1.0))
-        .left(Pixels(12.0));
+        .left(Pixels(10.0));
 
         Element::new(cx).width(Stretch(1.0)).height(Pixels(1.0));
 
@@ -994,20 +1135,62 @@ fn header(cx: &mut Context, lang: i32) {
                     |cx| cx.emit(UiMsg::SavePreset),
                     |cx| Label::new(cx, tr(lang, "save")),
                 )
-                .class("btn");
+                .class("btn")
+                .width(Pixels(64.0));
                 Button::new(
                     cx,
                     |cx| cx.emit(UiMsg::LoadPreset),
                     |cx| Label::new(cx, tr(lang, "load")),
                 )
-                .class("btn");
+                .class("btn")
+                .width(Pixels(64.0));
             })
-            .col_between(Pixels(6.0))
+            .col_between(Pixels(5.0))
             .height(Auto);
         })
         .height(Auto)
-        .row_between(Pixels(4.0))
-        .right(Pixels(26.0));
+        .row_between(Pixels(3.0))
+        .right(Pixels(16.0));
+
+        // Cable Management controls: Tidy / Studio / Off + Jacket color cycler.
+        VStack::new(cx, |cx| {
+            Label::new(cx, tr(lang, "cables")).class("group-label");
+            HStack::new(cx, |cx| {
+                for (mode, key) in [
+                    (0u8, "cables_tidy"),
+                    (1u8, "cables_studio"),
+                    (2u8, "cables_off"),
+                ] {
+                    Button::new(
+                        cx,
+                        move |cx| cx.emit(UiMsg::SetCableRouting(mode)),
+                        move |cx| Label::new(cx, tr(lang, key)),
+                    )
+                    .class("seg-btn")
+                    .width(Pixels(56.0))
+                    .toggle_class("first", mode == 0)
+                    .toggle_class("last", mode == 2)
+                    .checked(Data::cable_routing.map(move |r| *r == CableRouting::from_u8(mode)));
+                }
+                Button::new(
+                    cx,
+                    |cx| cx.emit(UiMsg::CycleCableJacket),
+                    move |cx| {
+                        Label::new(
+                            cx,
+                            Data::cable_jacket.map(move |j| tr(lang, j.i18n_key()).to_string()),
+                        )
+                    },
+                )
+                .class("btn")
+                .width(Pixels(58.0))
+                .left(Pixels(5.0));
+            })
+            .height(Auto);
+        })
+        .height(Auto)
+        .row_between(Pixels(3.0))
+        .right(Pixels(16.0));
 
         // Pedal naming.
         VStack::new(cx, |cx| {
@@ -1024,7 +1207,7 @@ fn header(cx: &mut Context, lang: i32) {
                         move |cx| Label::new(cx, tr(lang, key)),
                     )
                     .class("seg-btn")
-                    .width(Pixels(78.0))
+                    .width(Pixels(68.0))
                     .toggle_class("first", value == 0)
                     .toggle_class("last", value == 2)
                     .checked(Data::params.map(move |p| p.name_mode.value() == value));
@@ -1033,8 +1216,8 @@ fn header(cx: &mut Context, lang: i32) {
             .height(Auto);
         })
         .height(Auto)
-        .row_between(Pixels(4.0))
-        .right(Pixels(26.0));
+        .row_between(Pixels(3.0))
+        .right(Pixels(16.0));
 
         // Language.
         VStack::new(cx, |cx| {
@@ -1047,6 +1230,7 @@ fn header(cx: &mut Context, lang: i32) {
                         move |cx| Label::new(cx, text),
                     )
                     .class("seg-btn")
+                    .width(Pixels(36.0))
                     .toggle_class("first", value == 0)
                     .toggle_class("last", value == 2)
                     .checked(Data::params.map(move |p| p.language.value() == value));
@@ -1055,12 +1239,12 @@ fn header(cx: &mut Context, lang: i32) {
             .height(Auto);
         })
         .height(Auto)
-        .row_between(Pixels(4.0));
+        .row_between(Pixels(3.0));
     })
-    .height(Pixels(58.0));
+    .height(Pixels(54.0));
 }
 
-/// A compact strip that shows the signal flow and lets the user bypass each pedal.
+/// Interactive signal chain strip showing signal flow, bypass toggles, drag hint and reset order.
 fn chain_strip(cx: &mut Context, lang: i32) {
     HStack::new(cx, |cx| {
         test_transport(cx, lang);
@@ -1072,7 +1256,7 @@ fn chain_strip(cx: &mut Context, lang: i32) {
         Label::new(cx, tr(lang, "input_short"))
             .class("chain-end")
             .left(Pixels(14.0))
-            .right(Pixels(12.0))
+            .right(Pixels(6.0))
             .top(Stretch(1.0))
             .bottom(Stretch(1.0));
         Binding::new(
@@ -1080,16 +1264,16 @@ fn chain_strip(cx: &mut Context, lang: i32) {
             Data::params.map(|p| p.chain_order.value()),
             |cx, order| {
                 let order = index_to_order7(order.get(cx));
-                for idx in order {
+                for (pos, idx) in order.into_iter().enumerate() {
                     let spec = PEDALS[idx];
                     Label::new(cx, "›")
                         .class("chain-arrow")
-                        .left(Pixels(8.0))
-                        .right(Pixels(8.0))
+                        .left(Pixels(5.0))
+                        .right(Pixels(5.0))
                         .top(Stretch(1.0))
                         .bottom(Stretch(1.0));
                     ParamButton::new(cx, Data::params, move |p| on_param(p, idx))
-                        .with_label(spec.short)
+                        .with_label(format!("{} {}", pos + 1, spec.short))
                         .class("chain-node")
                         .top(Stretch(1.0))
                         .bottom(Stretch(1.0));
@@ -1098,14 +1282,34 @@ fn chain_strip(cx: &mut Context, lang: i32) {
         );
         Label::new(cx, "›")
             .class("chain-arrow")
-            .left(Pixels(8.0))
-            .right(Pixels(8.0))
+            .left(Pixels(5.0))
+            .right(Pixels(5.0))
             .top(Stretch(1.0))
             .bottom(Stretch(1.0));
         Label::new(cx, tr(lang, "output_short"))
             .class("chain-end")
+            .right(Pixels(10.0))
             .top(Stretch(1.0))
             .bottom(Stretch(1.0));
+
+        Element::new(cx).width(Stretch(1.0)).height(Pixels(1.0));
+
+        Label::new(cx, tr(lang, "drag_hint"))
+            .class("chain-hint")
+            .right(Pixels(10.0))
+            .top(Stretch(1.0))
+            .bottom(Stretch(1.0));
+
+        Button::new(
+            cx,
+            |cx| cx.emit(UiMsg::ResetOrder),
+            move |cx| Label::new(cx, tr(lang, "reset_order")),
+        )
+        .class("btn")
+        .class("chain-reset")
+        .right(Pixels(10.0))
+        .top(Stretch(1.0))
+        .bottom(Stretch(1.0));
     })
     .class("chain-strip");
 }
@@ -1163,43 +1367,69 @@ fn test_transport(cx: &mut Context, lang: i32) {
     .width(Auto);
 }
 
-/// The pedal rack: seven pedals in signal-chain order plus the MIDI panel.
-fn rack(cx: &mut Context, lang: i32, mode: NameMode) {
-    Binding::new(
-        cx,
-        Data::params.map(|p| p.chain_order.value()),
-        move |cx, order| {
-            let order = index_to_order7(order.get(cx));
-            VStack::new(cx, |cx| {
-                HStack::new(cx, |cx| {
-                    for (pos, &idx) in order.iter().enumerate().take(4) {
-                        pedal(cx, lang, mode, idx, pos);
-                    }
+/// The real slatted aluminum pedalboard deck holding the 7 stompboxes in chain order, plus the
+/// isolated 9V DC power supply and compact MIDI controller in bay 8.
+fn pedalboard_deck(
+    cx: &mut Context,
+    lang: i32,
+    mode: NameMode,
+    deck_bounds: Arc<Mutex<(f32, f32, f32, f32)>>,
+) {
+    let deck_lens = Data::root.map(|d| DeckVisualState {
+        cable_routing: d.cable_routing,
+        cable_jacket: d.cable_jacket,
+        show_dc_cables: d.show_dc_cables,
+        dragging_from: d.dragging_from,
+        drag_hover_slot: d.drag_hover_slot,
+        slot_active: slot_active_flags(&d.params),
+    });
+
+    ZStack::new(cx, |cx| {
+        PedalboardDeck::new(cx, deck_lens, deck_bounds).position_type(PositionType::SelfDirected);
+
+        Binding::new(
+            cx,
+            Data::params.map(|p| p.chain_order.value()),
+            move |cx, order| {
+                let order = index_to_order7(order.get(cx));
+                VStack::new(cx, |cx| {
+                    HStack::new(cx, |cx| {
+                        for (pos, &idx) in order.iter().enumerate().take(4) {
+                            pedal(cx, lang, mode, idx, pos);
+                        }
+                    })
+                    .col_between(Pixels(PEDAL_COL_GAP))
+                    .height(Pixels(PEDAL_H));
+
+                    HStack::new(cx, |cx| {
+                        for (pos, &idx) in order.iter().enumerate().skip(4) {
+                            pedal(cx, lang, mode, idx, pos);
+                        }
+                        bay8_psu_and_midi(cx, lang);
+                    })
+                    .col_between(Pixels(PEDAL_COL_GAP))
+                    .height(Pixels(PEDAL_H));
                 })
-                .col_between(Pixels(14.0))
-                .height(Pixels(PEDAL_H));
-                HStack::new(cx, |cx| {
-                    for (pos, &idx) in order.iter().enumerate().skip(4) {
-                        pedal(cx, lang, mode, idx, pos);
-                    }
-                    midi_card(cx, lang);
-                })
-                .col_between(Pixels(14.0))
-                .height(Pixels(PEDAL_H));
-            })
-            .row_between(Pixels(16.0))
-            .width(Pixels(PEDAL_W * 4.0 + 14.0 * 3.0));
-        },
-    );
+                .row_between(Pixels(PEDAL_ROW_GAP))
+                .child_left(Pixels(DECK_PAD_X))
+                .child_right(Pixels(DECK_PAD_X))
+                .child_top(Pixels(DECK_PAD_Y))
+                .child_bottom(Pixels(DECK_PAD_Y))
+                .position_type(PositionType::SelfDirected);
+            },
+        );
+    })
+    .width(Pixels(DECK_W))
+    .height(Pixels(DECK_H));
 }
 
-/// Draw the pedal with canonical index `idx` at chain position `pos` (0-based).
+/// Draw the stompbox with canonical index `idx` at chain position `pos` (0-based).
 fn pedal(cx: &mut Context, lang: i32, mode: NameMode, idx: usize, pos: usize) {
     let spec = PEDALS[idx];
     let palette = spec.palette;
     let accent = palette.accent;
-    // Product and model names stay stable across languages; only the descriptive CAB text is
-    // translated.
+    let light_ink = palette.class == "ink-light";
+
     let inspired = if spec.inspired == CAB_DESCRIPTION {
         tr(lang, "cab_description").to_string()
     } else {
@@ -1216,15 +1446,30 @@ fn pedal(cx: &mut Context, lang: i32, mode: NameMode, idx: usize, pos: usize) {
     };
 
     ZStack::new(cx, |cx| {
-        Plate::new(cx, palette).position_type(PositionType::SelfDirected);
+        Plate::new(cx, palette, spec.enclosure).position_type(PositionType::SelfDirected);
 
         VStack::new(cx, |cx| {
-            // Header: position badge, name, reorder buttons and bypass LED.
+            // Top hardware header: drag grip, slot badge, title, and quick left/right arrows.
             HStack::new(cx, |cx| {
+                DragGrip::new(
+                    cx,
+                    light_ink,
+                    move |cx| cx.emit(UiMsg::BeginDragPedal(pos)),
+                    |cx, x, y| cx.emit(UiMsg::UpdateDragCursor(x, y)),
+                    |cx, x, y| cx.emit(UiMsg::EndDragPedal(x, y)),
+                )
+                .width(Pixels(16.0))
+                .height(Pixels(22.0))
+                .top(Stretch(1.0))
+                .bottom(Stretch(1.0));
+
                 Label::new(cx, &format!("{}", pos + 1))
                     .class("pedal-index")
                     .class("dim-text")
-                    .width(Pixels(14.0));
+                    .width(Pixels(12.0))
+                    .top(Stretch(1.0))
+                    .bottom(Stretch(1.0));
+
                 VStack::new(cx, |cx| {
                     Label::new(cx, &title).class("pedal-title");
                     if !subtitle.is_empty() {
@@ -1234,83 +1479,54 @@ fn pedal(cx: &mut Context, lang: i32, mode: NameMode, idx: usize, pos: usize) {
                     }
                 })
                 .height(Auto)
-                .row_between(Pixels(1.0))
-                .width(Stretch(1.0));
-            })
-            .col_between(Pixels(4.0))
-            .height(Pixels(34.0));
+                .width(Stretch(1.0))
+                .top(Stretch(1.0))
+                .bottom(Stretch(1.0));
 
-            // Controls.
+                HStack::new(cx, |cx| {
+                    if pos > 0 {
+                        Button::new(
+                            cx,
+                            move |cx| cx.emit(UiMsg::MovePedalLeft(idx)),
+                            |cx| Label::new(cx, "‹"),
+                        )
+                        .class("move-btn");
+                    }
+                    if pos < 6 {
+                        Button::new(
+                            cx,
+                            move |cx| cx.emit(UiMsg::MovePedalRight(idx)),
+                            |cx| Label::new(cx, "›"),
+                        )
+                        .class("move-btn");
+                    }
+                })
+                .col_between(Pixels(2.0))
+                .width(Auto)
+                .height(Auto)
+                .top(Stretch(1.0))
+                .bottom(Stretch(1.0));
+            })
+            .col_between(Pixels(3.0))
+            .height(Pixels(28.0));
+
+            // Authentic pedal controls + LED layout.
             VStack::new(cx, |cx| {
-                pedal_controls(cx, lang, idx, accent);
+                pedal_controls(cx, lang, idx, accent, spec.knob);
             })
             .height(Stretch(1.0))
             .child_top(Stretch(1.0))
             .child_bottom(Stretch(1.0))
-            .row_between(Pixels(6.0));
+            .row_between(Pixels(2.0));
 
-            // Reorder buttons around the LED and footswitch.
-            HStack::new(cx, |cx| {
-                if pos > 0 {
-                    Button::new(
-                        cx,
-                        move |cx| cx.emit(UiMsg::MovePedalLeft(idx)),
-                        |cx| Label::new(cx, "‹"),
-                    )
-                    .class("move-btn")
-                    .top(Stretch(1.0))
-                    .bottom(Stretch(1.0));
-                } else {
-                    Element::new(cx)
-                        .width(Pixels(22.0))
-                        .height(Pixels(1.0))
-                        .hoverable(false);
-                }
-                Element::new(cx)
-                    .width(Stretch(1.0))
-                    .height(Pixels(1.0))
-                    .hoverable(false);
-                Led::new(
-                    cx,
-                    Data::params.map(move |p| on_param(p, idx).value()),
-                    accent,
-                )
-                .width(Pixels(10.0))
-                .height(Pixels(10.0))
-                .top(Stretch(1.0))
-                .bottom(Stretch(1.0))
-                .right(Pixels(14.0));
-                Footswitch::new(cx, Data::params, move |p| on_param(p, idx))
-                    .width(Pixels(44.0))
-                    .height(Pixels(44.0));
-                Element::new(cx)
-                    .width(Pixels(24.0))
-                    .height(Pixels(1.0))
-                    .hoverable(false);
-                Element::new(cx)
-                    .width(Stretch(1.0))
-                    .height(Pixels(1.0))
-                    .hoverable(false);
-                if pos < 6 {
-                    Button::new(
-                        cx,
-                        move |cx| cx.emit(UiMsg::MovePedalRight(idx)),
-                        |cx| Label::new(cx, "›"),
-                    )
-                    .class("move-btn")
-                    .top(Stretch(1.0))
-                    .bottom(Stretch(1.0));
-                } else {
-                    Element::new(cx)
-                        .width(Pixels(22.0))
-                        .height(Pixels(1.0))
-                        .hoverable(false);
-                }
-            })
-            .height(Pixels(48.0));
+            // Authentic footswitch section per pedal style.
+            pedal_footswitch(cx, idx, spec.footswitch, spec.stamp, accent);
         })
         .position_type(PositionType::SelfDirected)
-        .child_space(Pixels(16.0))
+        .child_left(Pixels(10.0))
+        .child_right(Pixels(10.0))
+        .child_top(Pixels(8.0))
+        .child_bottom(Pixels(10.0))
         .row_between(Pixels(2.0));
 
         Dim::new(cx, Data::params.map(move |p| !on_param(p, idx).value()))
@@ -1321,59 +1537,216 @@ fn pedal(cx: &mut Context, lang: i32, mode: NameMode, idx: usize, pos: usize) {
     .height(Pixels(PEDAL_H));
 }
 
-/// The knobs and toggles of one pedal.
-fn pedal_controls(cx: &mut Context, lang: i32, idx: usize, accent: [u8; 3]) {
+/// Hardware-authentic footswitch & LED placement at the bottom of each stompbox.
+fn pedal_footswitch(
+    cx: &mut Context,
+    idx: usize,
+    style: FootswitchStyle,
+    stamp: &'static str,
+    accent: [u8; 3],
+) {
+    match style {
+        FootswitchStyle::BossTreadle => {
+            // Iconic Boss full-width black rubber treadle with brand-free model stamp overlaid.
+            ZStack::new(cx, |cx| {
+                Footswitch::new(cx, Data::params, move |p| on_param(p, idx), style)
+                    .width(Stretch(1.0))
+                    .height(Stretch(1.0));
+                Label::new(cx, stamp)
+                    .class("treadle-stamp")
+                    .hoverable(false)
+                    .width(Stretch(1.0))
+                    .text_align(TextAlign::Center)
+                    .top(Pixels(26.0));
+            })
+            .width(Pixels(172.0))
+            .height(Pixels(78.0))
+            .left(Stretch(1.0))
+            .right(Stretch(1.0));
+        }
+        FootswitchStyle::RectangularPad => {
+            // Classic TS-808/TS9 nameplate band text + wide rectangular rubber stomp pad.
+            VStack::new(cx, |cx| {
+                Label::new(cx, stamp)
+                    .class("band-stamp")
+                    .width(Stretch(1.0))
+                    .text_align(TextAlign::Center)
+                    .bottom(Pixels(6.0));
+                Footswitch::new(cx, Data::params, move |p| on_param(p, idx), style)
+                    .width(Pixels(114.0))
+                    .height(Pixels(52.0))
+                    .left(Stretch(1.0))
+                    .right(Stretch(1.0));
+            })
+            .height(Pixels(78.0))
+            .child_top(Stretch(1.0));
+        }
+        FootswitchStyle::VintagePad => {
+            // Vintage CE-1 recessed rubber stomp pad.
+            VStack::new(cx, |cx| {
+                Footswitch::new(cx, Data::params, move |p| on_param(p, idx), style)
+                    .width(Pixels(126.0))
+                    .height(Pixels(54.0))
+                    .left(Stretch(1.0))
+                    .right(Stretch(1.0));
+            })
+            .height(Pixels(62.0))
+            .child_top(Stretch(1.0));
+        }
+        FootswitchStyle::Chrome3Pdt => {
+            // Bare chrome 3PDT stomp switch (Phase 90 / Cab Sim) with LED nearby.
+            VStack::new(cx, |cx| {
+                HStack::new(cx, |cx| {
+                    Led::new(
+                        cx,
+                        Data::params.map(move |p| on_param(p, idx).value()),
+                        accent,
+                    )
+                    .width(Pixels(9.0))
+                    .height(Pixels(9.0))
+                    .top(Stretch(1.0))
+                    .bottom(Stretch(1.0))
+                    .right(Pixels(12.0));
+                    Footswitch::new(cx, Data::params, move |p| on_param(p, idx), style)
+                        .width(Pixels(42.0))
+                        .height(Pixels(42.0));
+                    Element::new(cx)
+                        .width(Pixels(21.0))
+                        .height(Pixels(1.0))
+                        .hoverable(false);
+                })
+                .height(Pixels(44.0))
+                .child_left(Stretch(1.0))
+                .child_right(Stretch(1.0));
+                Label::new(cx, stamp)
+                    .class("mxr-stamp")
+                    .width(Stretch(1.0))
+                    .text_align(TextAlign::Center);
+            })
+            .height(Pixels(68.0))
+            .row_between(Pixels(4.0))
+            .child_top(Stretch(1.0));
+        }
+    }
+}
+
+/// Authentic control layout for each of the 7 stompboxes.
+fn pedal_controls(cx: &mut Context, lang: i32, idx: usize, accent: [u8; 3], knob_style: KnobStyle) {
     match idx {
-        0 => knob_row(cx, |cx| {
-            knob_cell(cx, lang, "drive", 62.0, accent, |p| &p.gd_drive);
-            knob_cell(cx, lang, "tone", 62.0, accent, |p| &p.gd_tone);
-            knob_cell(cx, lang, "level", 62.0, accent, |p| &p.gd_level);
-        }),
-        1 => knob_row(cx, |cx| {
-            knob_cell(cx, lang, "dist", 62.0, accent, |p| &p.as_dist);
-            knob_cell(cx, lang, "tone", 62.0, accent, |p| &p.as_tone);
-            knob_cell(cx, lang, "level", 62.0, accent, |p| &p.as_level);
-        }),
-        2 => {
+        // 0: Green Overdrive (TS-808/TS9 triangle: DRIVE top-left, LEVEL top-right, red LED + small TONE center-low)
+        0 => {
             knob_row(cx, |cx| {
-                knob_cell(cx, lang, "rate", 62.0, accent, |p| &p.ch_rate);
-                knob_cell(cx, lang, "depth", 62.0, accent, |p| &p.ch_depth);
-                knob_cell(cx, lang, "level", 62.0, accent, |p| &p.ch_level);
+                knob_cell(cx, lang, "drive", 46.0, accent, knob_style, |p| &p.gd_drive);
+                VStack::new(cx, |cx| {
+                    Led::new(cx, Data::params.map(|p| p.gd_on.value()), accent)
+                        .width(Pixels(8.0))
+                        .height(Pixels(8.0))
+                        .left(Stretch(1.0))
+                        .right(Stretch(1.0))
+                        .top(Pixels(10.0));
+                })
+                .width(Pixels(24.0))
+                .height(Auto);
+                knob_cell(cx, lang, "level", 46.0, accent, knob_style, |p| &p.gd_level);
+            });
+            knob_row(cx, |cx| {
+                knob_cell(cx, lang, "tone", 38.0, accent, knob_style, |p| &p.gd_tone);
+            });
+        }
+        // 1: Amber Distortion (Boss DS-1: CHECK LED top-center, TONE left, LEVEL center-low, DIST right)
+        1 => {
+            check_led_row(cx, idx, accent);
+            knob_row(cx, |cx| {
+                knob_cell(cx, lang, "tone", 46.0, accent, knob_style, |p| &p.as_tone);
+                VStack::new(cx, |cx| {
+                    knob_cell(cx, lang, "level", 38.0, accent, knob_style, |p| &p.as_level);
+                })
+                .top(Pixels(16.0))
+                .height(Auto)
+                .width(Auto);
+                knob_cell(cx, lang, "dist", 46.0, accent, knob_style, |p| &p.as_dist);
+            });
+        }
+        // 2: Blue Chorus/Vibrato (Boss CE-1: red LED, LEVEL / DEPTH / RATE, Vibrato toggle)
+        2 => {
+            check_led_row(cx, idx, accent);
+            knob_row(cx, |cx| {
+                knob_cell(cx, lang, "level", 44.0, accent, knob_style, |p| &p.ch_level);
+                knob_cell(cx, lang, "depth", 44.0, accent, knob_style, |p| &p.ch_depth);
+                knob_cell(cx, lang, "rate", 44.0, accent, knob_style, |p| &p.ch_rate);
             });
             pill(cx, tr(lang, "vibrato"), |cx| {
                 ParamButton::new(cx, Data::params, |p| &p.ch_vibrato)
             });
         }
+        // 3: 90 Phase (MXR Phase 90: single large central SPEED knob)
         3 => knob_row(cx, |cx| {
-            knob_cell(cx, lang, "speed", 96.0, accent, |p| &p.ph_speed);
+            knob_cell(cx, lang, "speed", 84.0, accent, knob_style, |p| &p.ph_speed);
         }),
+        // 4: Digital Delay 3 (Boss DD-3: CHECK LED, E.LEVEL / F.BACK / TIME + Hold mode switch)
         4 => {
+            check_led_row(cx, idx, accent);
             knob_row(cx, |cx| {
-                knob_cell(cx, lang, "time", 62.0, accent, |p| &p.dd_time);
-                knob_cell(cx, lang, "feedback", 62.0, accent, |p| &p.dd_feedback);
-                knob_cell(cx, lang, "e_level", 62.0, accent, |p| &p.dd_level);
+                knob_cell(cx, lang, "e_level", 42.0, accent, knob_style, |p| {
+                    &p.dd_level
+                });
+                knob_cell(cx, lang, "feedback", 42.0, accent, knob_style, |p| {
+                    &p.dd_feedback
+                });
+                knob_cell(cx, lang, "time", 42.0, accent, knob_style, |p| &p.dd_time);
             });
             pill(cx, tr(lang, "hold"), |cx| {
                 ParamButton::new(cx, Data::params, |p| &p.dd_hold)
             });
         }
-        5 => knob_row(cx, |cx| {
-            knob_cell(cx, lang, "rate", 62.0, accent, |p| &p.ad_rate);
-            knob_cell(cx, lang, "echo", 62.0, accent, |p| &p.ad_echo);
-            knob_cell(cx, lang, "intensity", 62.0, accent, |p| &p.ad_intensity);
-        }),
+        // 5: Analog Delay 2 (Boss DM-2: CHECK LED, RATE left, INTENSITY center-low, ECHO right)
+        5 => {
+            check_led_row(cx, idx, accent);
+            knob_row(cx, |cx| {
+                knob_cell(cx, lang, "rate", 46.0, accent, knob_style, |p| &p.ad_rate);
+                VStack::new(cx, |cx| {
+                    knob_cell(cx, lang, "intensity", 38.0, accent, knob_style, |p| {
+                        &p.ad_intensity
+                    });
+                })
+                .top(Pixels(16.0))
+                .height(Auto)
+                .width(Auto);
+                knob_cell(cx, lang, "echo", 46.0, accent, knob_style, |p| &p.ad_echo);
+            });
+        }
+        // 6: Cab Sim (Boutique 5-knob IR / Cab Sim stompbox)
         _ => {
             knob_row(cx, |cx| {
-                knob_cell(cx, lang, "low", 46.0, accent, |p| &p.cab_low);
-                knob_cell(cx, lang, "mid", 46.0, accent, |p| &p.cab_mid);
-                knob_cell(cx, lang, "high", 46.0, accent, |p| &p.cab_high);
+                knob_cell(cx, lang, "low", 40.0, accent, knob_style, |p| &p.cab_low);
+                knob_cell(cx, lang, "mid", 40.0, accent, knob_style, |p| &p.cab_mid);
+                knob_cell(cx, lang, "high", 40.0, accent, knob_style, |p| &p.cab_high);
             });
             knob_row(cx, |cx| {
-                knob_cell(cx, lang, "presence", 46.0, accent, |p| &p.cab_presence);
-                knob_cell(cx, lang, "output", 46.0, accent, |p| &p.cab_output);
+                knob_cell(cx, lang, "presence", 40.0, accent, knob_style, |p| {
+                    &p.cab_presence
+                });
+                knob_cell(cx, lang, "output", 40.0, accent, knob_style, |p| {
+                    &p.cab_output
+                });
             });
         }
     }
+}
+
+fn check_led_row(cx: &mut Context, idx: usize, accent: [u8; 3]) {
+    HStack::new(cx, |cx| {
+        Led::new(
+            cx,
+            Data::params.map(move |p| on_param(p, idx).value()),
+            accent,
+        )
+        .width(Pixels(8.0))
+        .height(Pixels(8.0));
+    })
+    .height(Pixels(12.0))
+    .child_left(Stretch(1.0))
+    .child_right(Stretch(1.0));
 }
 
 fn knob_row<F: FnOnce(&mut Context)>(cx: &mut Context, content: F) {
@@ -1384,13 +1757,14 @@ fn knob_row<F: FnOnce(&mut Context)>(cx: &mut Context, content: F) {
         .col_between(Pixels(2.0));
 }
 
-/// A labelled knob with a value readout underneath.
+/// A labelled hardware knob with a compact value readout underneath.
 fn knob_cell<F>(
     cx: &mut Context,
     lang: i32,
     key: &'static str,
     size: f32,
     accent: [u8; 3],
+    style: KnobStyle,
     param: F,
 ) where
     F: 'static + Copy + Fn(&Arc<OgsParams>) -> &FloatParam,
@@ -1401,7 +1775,7 @@ fn knob_cell<F>(
             .class("dim-text")
             .width(Stretch(1.0))
             .text_align(TextAlign::Center);
-        Knob::new(cx, Data::gui.get(cx), Data::params, param, accent)
+        Knob::new(cx, Data::gui.get(cx), Data::params, param, accent, style)
             .width(Pixels(size))
             .height(Pixels(size))
             .left(Stretch(1.0))
@@ -1417,12 +1791,12 @@ fn knob_cell<F>(
         .width(Stretch(1.0))
         .text_align(TextAlign::Center);
     })
-    .width(Pixels(size.max(62.0) + 12.0))
+    .width(Pixels(size.max(50.0) + 8.0))
     .height(Auto)
-    .row_between(Pixels(3.0));
+    .row_between(Pixels(1.0));
 }
 
-/// A small toggle pill (for example Vibrato or Hold) centred under the knobs.
+/// A small toggle pill (Vibrato or Hold) centred under the knobs.
 fn pill<F>(cx: &mut Context, text: &'static str, button: F)
 where
     F: FnOnce(&mut Context) -> Handle<ParamButton>,
@@ -1435,8 +1809,8 @@ where
     .child_right(Stretch(1.0));
 }
 
-/// An input or output gain strip with a level meter.
-fn io_strip<F, R, P, T>(
+/// Side-mounted brushed aluminum Input/Output Patchbay with 1/4" jack socket, gain knob, and VU meter.
+fn io_patchbay<F, R, P, T>(
     cx: &mut Context,
     title: &'static str,
     gain: F,
@@ -1455,11 +1829,24 @@ fn io_strip<F, R, P, T>(
             .width(Stretch(1.0))
             .text_align(TextAlign::Center);
 
-        Knob::new(cx, Data::gui.get(cx), Data::params, gain, IO_ACCENT)
-            .width(Pixels(72.0))
-            .height(Pixels(72.0))
+        JackSocket::new(cx)
+            .width(Pixels(28.0))
+            .height(Pixels(28.0))
             .left(Stretch(1.0))
             .right(Stretch(1.0));
+
+        Knob::new(
+            cx,
+            Data::gui.get(cx),
+            Data::params,
+            gain,
+            IO_ACCENT,
+            KnobStyle::MachinedAluminum,
+        )
+        .width(Pixels(62.0))
+        .height(Pixels(62.0))
+        .left(Stretch(1.0))
+        .right(Stretch(1.0));
 
         Label::new(
             cx,
@@ -1471,10 +1858,9 @@ fn io_strip<F, R, P, T>(
         .width(Stretch(1.0))
         .text_align(TextAlign::Center);
 
-        // Meter with a dB scale.
         HStack::new(cx, |cx| {
             LevelMeter::new(cx, rms_db, peak_db)
-                .width(Pixels(26.0))
+                .width(Pixels(24.0))
                 .height(Stretch(1.0));
             ZStack::new(cx, |cx| {
                 for db in [0, -6, -12, -24, -36, -48] {
@@ -1483,10 +1869,10 @@ fn io_strip<F, R, P, T>(
                         .class("scale-label")
                         .position_type(PositionType::SelfDirected)
                         .top(Percentage((1.0 - frac) * 100.0 - 1.5))
-                        .left(Pixels(6.0));
+                        .left(Pixels(5.0));
                 }
             })
-            .width(Pixels(26.0))
+            .width(Pixels(24.0))
             .height(Stretch(1.0));
         })
         .col_between(Pixels(2.0))
@@ -1500,16 +1886,84 @@ fn io_strip<F, R, P, T>(
             .text_align(TextAlign::Center);
     })
     .class("io-strip")
-    .width(Pixels(104.0))
-    .child_space(Pixels(12.0))
-    .row_between(Pixels(8.0));
+    .width(Pixels(96.0))
+    .height(Pixels(DECK_H))
+    .child_space(Pixels(10.0))
+    .row_between(Pixels(7.0));
 }
 
-/// MIDI learn panel, shown in the free slot of the second rack row.
-fn midi_card(cx: &mut Context, lang: i32) {
+/// Bay 8 (bottom-right of the pedalboard): Isolated 9V DC Power Supply brick stacked above a
+/// compact MIDI controller module.
+fn bay8_psu_and_midi(cx: &mut Context, lang: i32) {
     VStack::new(cx, |cx| {
-        Label::new(cx, "MIDI").class("card-title");
-        Label::new(cx, tr(lang, "midi_target")).class("card-sub");
+        psu_brick(cx, lang);
+        midi_module(cx, lang);
+    })
+    .width(Pixels(PEDAL_W))
+    .height(Pixels(PEDAL_H))
+    .row_between(Pixels(12.0));
+}
+
+/// Isolated 9V DC power supply brick (`ISO-POWER 8`) with live current draw and DC harness toggle.
+fn psu_brick(cx: &mut Context, lang: i32) {
+    let psu_lens = Data::root.map(|d| PsuVisualState {
+        slot_active: slot_active_flags(&d.params),
+        total_ma: total_psu_ma(&d.params),
+        show_dc_cables: d.show_dc_cables,
+    });
+
+    ZStack::new(cx, |cx| {
+        PowerSupplyPlate::new(cx, psu_lens).position_type(PositionType::SelfDirected);
+
+        VStack::new(cx, |cx| {
+            // Space reserved for the 7 canvas-drawn 9V DC barrel jacks and LEDs at the top.
+            Element::new(cx).height(Pixels(28.0)).hoverable(false);
+
+            HStack::new(cx, |cx| {
+                VStack::new(cx, |cx| {
+                    Label::new(cx, "ISO-POWER 8").class("psu-title");
+                    Label::new(cx, tr(lang, "psu_sub")).class("psu-sub");
+                })
+                .height(Auto)
+                .width(Stretch(1.0));
+
+                Button::new(
+                    cx,
+                    |cx| cx.emit(UiMsg::ToggleDcCables),
+                    move |cx| Label::new(cx, tr(lang, "dc_cables")),
+                )
+                .class("psu-dc-btn")
+                .checked(Data::show_dc_cables);
+            })
+            .height(Auto)
+            .col_between(Pixels(6.0));
+
+            Label::new(
+                cx,
+                Data::params.map(|p| format!("{} / {} mA · 9V DC", total_psu_ma(p), PSU_MAX_MA)),
+            )
+            .class("psu-readout")
+            .top(Pixels(6.0));
+        })
+        .position_type(PositionType::SelfDirected)
+        .child_left(Pixels(16.0))
+        .child_right(Pixels(16.0))
+        .child_top(Pixels(6.0))
+        .child_bottom(Pixels(10.0));
+    })
+    .width(Pixels(PEDAL_W))
+    .height(Pixels(136.0));
+}
+
+/// Compact stompbox-sized MIDI controller module sitting below the isolated PSU.
+fn midi_module(cx: &mut Context, lang: i32) {
+    VStack::new(cx, |cx| {
+        HStack::new(cx, |cx| {
+            Label::new(cx, "MIDI CTRL").class("card-title");
+            Element::new(cx).width(Stretch(1.0)).height(Pixels(1.0));
+            Label::new(cx, tr(lang, "midi_target")).class("card-sub");
+        })
+        .height(Auto);
 
         HStack::new(cx, |cx| {
             Button::new(
@@ -1534,8 +1988,8 @@ fn midi_card(cx: &mut Context, lang: i32) {
             .class("square");
         })
         .class("target-box")
-        .col_between(Pixels(6.0))
-        .child_space(Pixels(8.0));
+        .col_between(Pixels(4.0))
+        .child_space(Pixels(5.0));
 
         HStack::new(cx, |cx| {
             Button::new(
@@ -1544,7 +1998,7 @@ fn midi_card(cx: &mut Context, lang: i32) {
                 |cx| Label::new(cx, tr(lang, "learn")),
             )
             .class("btn")
-            .class("wide")
+            .width(Stretch(1.0))
             .toggle_class("armed", Data::learn_armed);
             Button::new(
                 cx,
@@ -1552,30 +2006,53 @@ fn midi_card(cx: &mut Context, lang: i32) {
                 |cx| Label::new(cx, tr(lang, "cancel")),
             )
             .class("btn")
-            .class("wide");
+            .width(Stretch(1.0));
         })
         .height(Auto)
-        .col_between(Pixels(8.0));
+        .col_between(Pixels(6.0));
 
-        Label::new(cx, tr(lang, "help"))
+        Label::new(cx, tr(lang, "midi_hint"))
             .class("help-text")
-            .width(Pixels(PEDAL_W - 38.0));
+            .width(Pixels(PEDAL_W - 26.0));
     })
     .class("card")
     .width(Pixels(PEDAL_W))
-    .height(Pixels(PEDAL_H))
-    .child_space(Pixels(18.0))
-    .row_between(Pixels(8.0));
+    .height(Pixels(148.0))
+    .child_space(Pixels(12.0))
+    .row_between(Pixels(7.0));
 }
 
 fn footer(cx: &mut Context) {
     HStack::new(cx, |cx| {
         Label::new(cx, Data::status)
             .class("status")
-            .width(Stretch(1.0));
-        Label::new(cx, concat!("v", env!("CARGO_PKG_VERSION"))).class("version");
+            .width(Stretch(1.0))
+            .top(Stretch(1.0))
+            .bottom(Stretch(1.0));
+        HStack::new(cx, |cx| {
+            Button::new(cx, |cx| cx.emit(UiMsg::ZoomOut), |cx| Label::new(cx, "−"))
+                .class("zoom-btn");
+            Button::new(
+                cx,
+                |cx| cx.emit(UiMsg::ZoomReset),
+                |cx| Label::new(cx, "1:1"),
+            )
+            .class("zoom-btn")
+            .class("zoom-reset");
+            Button::new(cx, |cx| cx.emit(UiMsg::ZoomIn), |cx| Label::new(cx, "+"))
+                .class("zoom-btn");
+        })
+        .col_between(Pixels(3.0))
+        .width(Auto)
+        .height(Auto)
+        .right(Pixels(12.0));
+        Label::new(cx, concat!("v", env!("CARGO_PKG_VERSION")))
+            .class("version")
+            .right(Pixels(18.0))
+            .top(Stretch(1.0))
+            .bottom(Stretch(1.0));
     })
-    .height(Pixels(18.0));
+    .height(Pixels(20.0));
 }
 
 #[cfg(test)]
@@ -1594,6 +2071,36 @@ mod tests {
         let mut sorted = *order;
         sorted.sort_unstable();
         assert_eq!(sorted, [0, 1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn clamp_scale_bounds_and_handles_non_finite() {
+        assert_eq!(clamp_scale(0.1), MIN_SCALE);
+        assert_eq!(clamp_scale(5.0), MAX_SCALE);
+        assert_eq!(clamp_scale(1.0), 1.0);
+        assert_eq!(clamp_scale(f64::NAN), DEFAULT_SCALE);
+        assert_eq!(clamp_scale(f64::INFINITY), DEFAULT_SCALE);
+    }
+
+    #[test]
+    fn reorder_order7_moves_and_shifts_cleanly() {
+        let base = [0, 1, 2, 3, 4, 5, 6];
+        assert_eq!(reorder_order7(base, 0, 3), [1, 2, 3, 0, 4, 5, 6]);
+        assert_eq!(reorder_order7(base, 5, 1), [0, 5, 1, 2, 3, 4, 6]);
+        assert_eq!(reorder_order7(base, 2, 2), base);
+        // Out-of-bounds indices clamp safely instead of panicking.
+        let clamped = reorder_order7(base, 99, 0);
+        assert_eq!(clamped, [6, 0, 1, 2, 3, 4, 5]);
+        assert_permutation(&clamped);
+    }
+
+    #[test]
+    fn total_psu_ma_tracks_engaged_pedals() {
+        let p = OgsParams::default();
+        let full = total_psu_ma(&p);
+        let expected: u16 = BUFFER_STANDBY_MA + PEDALS.iter().map(|s| s.current_ma).sum::<u16>();
+        assert_eq!(full, expected);
+        assert!(full < PSU_MAX_MA);
     }
 
     #[test]
@@ -1652,7 +2159,6 @@ mod tests {
         assert_eq!(amp_to_db(f32::INFINITY), READOUT_MAX_DB);
         assert!((amp_to_db(1.0)).abs() < 1e-4);
         assert_eq!(amp_to_db(1.0e9), READOUT_MAX_DB);
-        // Overs above the meter ceiling are still reported.
         assert!((amp_to_db(2.0) - 6.0206).abs() < 1e-3);
     }
 
@@ -1706,7 +2212,6 @@ mod tests {
         for (idx, expected) in names.iter().enumerate() {
             assert_eq!(on_param(&p, idx).name(), *expected);
         }
-        // Out-of-range indices fall back to the last pedal instead of panicking.
         assert_eq!(on_param(&p, 99).name(), "Cab Sim On");
     }
 
@@ -1787,7 +2292,6 @@ mod tests {
         let p = OgsParams::default();
         let board = board_from_params(&p);
 
-        // Canonical slot 4 is Digital Delay 3.
         let digital = board
             .slot(PedalKind::DigitalDelay3)
             .expect("digital delay slot");
@@ -1800,7 +2304,6 @@ mod tests {
         );
         assert_eq!(digital.get("repeat_rate"), None);
 
-        // Canonical slot 5 is Analog Delay 2.
         let analog = board
             .slot(PedalKind::AnalogDelay2)
             .expect("analog delay slot");

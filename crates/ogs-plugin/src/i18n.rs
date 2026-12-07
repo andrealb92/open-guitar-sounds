@@ -292,6 +292,44 @@ const STRINGS: &[(&str, [&str; 3])] = &[
             "El archivo WAV es demasiado grande para cargarlo.",
         ],
     ),
+    ("cables", ["Cable Routing", "Cabos", "Cableado"]),
+    ("cables_tidy", ["Tidy", "Limpo", "Limpio"]),
+    ("cables_studio", ["Top", "Topo", "Arriba"]),
+    ("cables_off", ["Off", "Sem", "Sin"]),
+    ("cable_black", ["Black", "Preto", "Negro"]),
+    ("cable_tweed", ["Tweed", "Tweed", "Tweed"]),
+    ("cable_red", ["Red", "Verm.", "Rojo"]),
+    ("cable_blue", ["Blue", "Azul", "Azul"]),
+    (
+        "drag_hint",
+        [
+            "Drag ⋮⋮ on a pedal to reorder",
+            "Arraste ⋮⋮ no pedal para reordenar",
+            "Arrastra ⋮⋮ en un pedal para reordenar",
+        ],
+    ),
+    ("reset_order", ["Reset", "Padrão", "Reiniciar"]),
+    (
+        "order_reset",
+        [
+            "Signal chain reset to default order.",
+            "Ordem da cadeia restaurada ao padrão.",
+            "Orden de la cadena restablecido.",
+        ],
+    ),
+    (
+        "psu_sub",
+        ["Isolated Power", "Fonte Isolada", "Fuente Aislada"],
+    ),
+    ("dc_cables", ["9V Wires", "Cabos 9V", "Cables 9V"]),
+    (
+        "midi_hint",
+        [
+            "CC60-66 bypass · CC20/21 gain · PC preset",
+            "CC60-66 bypass · CC20/21 ganho · PC preset",
+            "CC60-66 bypass · CC20/21 ganancia · PC preset",
+        ],
+    ),
 ];
 
 /// Translate a UI key into the given language.
@@ -311,7 +349,14 @@ mod tests {
 
     /// Keys whose English, Portuguese (Brazil) and Spanish strings are
     /// intentionally identical: technical abbreviations and loanwords.
-    const IDENTICAL_TO_EN: &[&str] = &["preset", "bypass", "drive", "dist", "vibrato"];
+    const IDENTICAL_TO_EN: &[&str] = &[
+        "preset",
+        "bypass",
+        "drive",
+        "dist",
+        "vibrato",
+        "cable_tweed",
+    ];
 
     #[test]
     fn every_key_is_translated_in_all_languages() {
