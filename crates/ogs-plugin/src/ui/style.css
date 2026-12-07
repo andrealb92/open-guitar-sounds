@@ -1,4 +1,4 @@
-/* Open Guitar Sounds editor theme. Custom-drawn widgets (knobs, LEDs, plates) paint themselves. */
+/* Open Guitar Sounds pedalboard editor theme. Custom-drawn hardware widgets paint themselves. */
 
 * {
     font-family: "Noto Sans";
@@ -6,33 +6,33 @@
 
 label {
     color: #e9ebf2;
-    font-size: 12;
+    font-size: 11;
 }
 
 /* ---- Header ------------------------------------------------------------------------------ */
 
 .brand-title {
-    font-size: 21;
+    font-size: 19;
     font-weight: bold;
     color: #f4f5f9;
 }
 
 .brand-sub {
-    font-size: 11;
+    font-size: 10;
     color: #8a90a2;
 }
 
 .group-label {
     font-size: 9;
     font-weight: bold;
-    color: #6f7587;
+    color: #747b8e;
 }
 
 .seg-btn,
 .btn {
-    height: 30px;
-    background-color: #1b1d24;
-    border-color: #323644;
+    height: 28px;
+    background-color: #191b22;
+    border-color: #303442;
     border-width: 1px;
     child-left: 1s;
     child-right: 1s;
@@ -40,30 +40,26 @@ label {
     child-bottom: 1s;
 }
 
-.seg-btn {
-    width: 42px;
-}
-
 .seg-btn.first {
-    border-top-left-radius: 7px;
-    border-bottom-left-radius: 7px;
+    border-top-left-radius: 6px;
+    border-bottom-left-radius: 6px;
 }
 
 .seg-btn.last {
-    border-top-right-radius: 7px;
-    border-bottom-right-radius: 7px;
+    border-top-right-radius: 6px;
+    border-bottom-right-radius: 6px;
 }
 
 .seg-btn label,
 .btn label {
-    font-size: 11;
+    font-size: 10;
     font-weight: bold;
     color: #9aa1b4;
 }
 
 .seg-btn:hover,
 .btn:hover {
-    background-color: #262933;
+    background-color: #252832;
 }
 
 .seg-btn:checked {
@@ -76,16 +72,16 @@ label {
 }
 
 .btn {
-    width: 78px;
-    border-radius: 7px;
-}
-
-.btn.wide {
-    width: 96px;
+    border-radius: 6px;
 }
 
 .btn.square {
-    width: 34px;
+    width: 28px;
+    height: 26px;
+}
+
+.btn.armed {
+    border-color: #ffb13d;
 }
 
 .btn.armed label {
@@ -93,37 +89,37 @@ label {
 }
 
 .btn:active {
-    background-color: #14161b;
+    background-color: #12141a;
 }
 
 /* ---- Signal chain strip ------------------------------------------------------------------- */
 
 .chain-strip {
-    height: 46px;
-    background-color: #12141a;
-    border-color: #262a35;
+    height: 42px;
+    background-color: #121419;
+    border-color: #272b36;
     border-width: 1px;
-    border-radius: 12px;
+    border-radius: 10px;
 }
 
 .chain-end {
     font-size: 10;
     font-weight: bold;
-    color: #6f7587;
+    color: #7c8398;
 }
 
 .chain-arrow {
-    font-size: 14;
-    color: #3d4252;
+    font-size: 13;
+    color: #464c5e;
 }
 
 .chain-node {
-    width: 74px;
-    height: 28px;
-    background-color: #1a1c23;
-    border-color: #2f3340;
+    width: 68px;
+    height: 26px;
+    background-color: #1a1c24;
+    border-color: #2f3342;
     border-width: 1px;
-    border-radius: 14px;
+    border-radius: 13px;
     child-left: 1s;
     child-right: 1s;
     child-top: 1s;
@@ -131,22 +127,22 @@ label {
 }
 
 .chain-node label {
-    font-size: 11;
+    font-size: 10;
     font-weight: bold;
-    color: #666d80;
+    color: #6b7286;
 }
 
 .chain-node:hover {
-    background-color: #242732;
+    background-color: #252936;
 }
 
 .chain-node:checked {
-    background-color: #1f2a2a;
+    background-color: #1d2c28;
     border-color: #3ddc97;
 }
 
 .chain-node:checked label {
-    color: #bff7dd;
+    color: #c4fae0;
 }
 
 .chain-divider {
@@ -172,19 +168,29 @@ label {
     color: #ffb13d;
 }
 
+.chain-hint {
+    font-size: 10;
+    color: #6f768a;
+}
+
+.chain-reset {
+    width: 72px;
+    height: 24px;
+}
+
 /* ---- Pedals ------------------------------------------------------------------------------- */
 
 .pedal-title {
-    font-size: 14;
+    font-size: 12;
     font-weight: bold;
 }
 
 .pedal-sub {
-    font-size: 9;
+    font-size: 8;
 }
 
 .pedal-index {
-    font-size: 10;
+    font-size: 9;
     font-weight: bold;
 }
 
@@ -193,31 +199,48 @@ label {
 }
 
 .ink-dark label {
-    color: #1d1608;
+    color: #1b1407;
 }
 
 .ink-light .dim-text {
-    color: #d3d7e4;
+    color: #d8dce8;
 }
 
 .ink-dark .dim-text {
-    color: #4a3d1c;
+    color: #3b2d12;
 }
 
 .knob-label {
-    font-size: 10;
+    font-size: 9;
     font-weight: bold;
 }
 
 .knob-value {
+    font-size: 9;
+}
+
+.treadle-stamp {
     font-size: 10;
+    font-weight: bold;
+    color: #d4d8e2;
+}
+
+.band-stamp {
+    font-size: 11;
+    font-weight: bold;
+    color: #e9f5ec;
+}
+
+.mxr-stamp {
+    font-size: 11;
+    font-weight: bold;
 }
 
 .move-btn {
-    width: 22px;
-    height: 20px;
-    background-color: rgba(0, 0, 0, 0.16);
-    border-radius: 5px;
+    width: 16px;
+    height: 18px;
+    background-color: rgba(0, 0, 0, 0.18);
+    border-radius: 4px;
     child-left: 1s;
     child-right: 1s;
     child-top: 1s;
@@ -225,25 +248,25 @@ label {
 }
 
 .move-btn:hover {
-    background-color: rgba(0, 0, 0, 0.35);
+    background-color: rgba(0, 0, 0, 0.40);
 }
 
 .move-btn label {
-    font-size: 14;
+    font-size: 12;
     color: #ffffff;
 }
 
 .ink-dark .move-btn label {
-    color: #1d1608;
+    color: #1b1407;
 }
 
 .pill {
-    height: 22px;
-    width: 76px;
-    background-color: rgba(0, 0, 0, 0.27);
-    border-radius: 11px;
+    height: 20px;
+    width: 68px;
+    background-color: rgba(0, 0, 0, 0.28);
+    border-radius: 10px;
     border-width: 1px;
-    border-color: rgba(255, 255, 255, 0.20);
+    border-color: rgba(255, 255, 255, 0.22);
     child-left: 1s;
     child-right: 1s;
     child-top: 1s;
@@ -251,7 +274,7 @@ label {
 }
 
 .pill label {
-    font-size: 10;
+    font-size: 9;
     font-weight: bold;
 }
 
@@ -263,13 +286,12 @@ label {
     color: #f6f7fb;
 }
 
-.ink-light .pill:checked label,
-.ink-dark .pill:checked label {
+.ink-light .pill:checked label {
     color: #14161b;
 }
 
 .ink-dark .pill label {
-    color: #1d1608;
+    color: #1b1407;
 }
 
 .ink-dark .pill {
@@ -285,85 +307,172 @@ label {
     color: #fff7e0;
 }
 
-/* ---- I/O strips --------------------------------------------------------------------------- */
+/* ---- I/O Patchbays ------------------------------------------------------------------------ */
 
 .io-strip {
-    background-color: #14161b;
-    border-color: #272b36;
+    background-color: #16181e;
+    border-color: #2b303c;
     border-width: 1px;
-    border-radius: 14px;
+    border-radius: 12px;
 }
 
 .io-title {
-    font-size: 10;
+    font-size: 9;
     font-weight: bold;
-    color: #8a90a2;
+    color: #9399ab;
 }
 
 .io-value {
-    font-size: 11;
+    font-size: 10;
     font-weight: bold;
-    color: #e9ebf2;
+    color: #eceef4;
 }
 
 .io-db {
-    font-size: 10;
+    font-size: 9;
     color: #8a90a2;
 }
 
 .scale-label {
     font-size: 8;
-    color: #5d6376;
+    color: #60677a;
 }
 
-/* ---- MIDI card ---------------------------------------------------------------------------- */
+/* ---- Isolated Power Supply & MIDI Module -------------------------------------------------- */
+
+.psu-title {
+    font-size: 12;
+    font-weight: bold;
+    color: #f0f2f7;
+}
+
+.psu-sub {
+    font-size: 9;
+    color: #868da0;
+}
+
+.psu-readout {
+    font-size: 10;
+    font-weight: bold;
+    color: #74e6a4;
+}
+
+.psu-dc-btn {
+    width: 62px;
+    height: 22px;
+    background-color: #14161c;
+    border-color: #363b4a;
+    border-width: 1px;
+    border-radius: 5px;
+    child-left: 1s;
+    child-right: 1s;
+    child-top: 1s;
+    child-bottom: 1s;
+}
+
+.psu-dc-btn label {
+    font-size: 9;
+    font-weight: bold;
+    color: #8a91a4;
+}
+
+.psu-dc-btn:checked {
+    background-color: #1f3329;
+    border-color: #46d98c;
+}
+
+.psu-dc-btn:checked label {
+    color: #9ff7c4;
+}
 
 .card {
-    background-color: #14161b;
-    border-color: #272b36;
+    background-color: #16181e;
+    border-color: #2c313e;
     border-width: 1px;
-    border-radius: 14px;
+    border-radius: 10px;
 }
 
 .card-title {
-    font-size: 15;
+    font-size: 12;
     font-weight: bold;
-    color: #f4f5f9;
+    color: #f2f4f8;
 }
 
 .card-sub {
-    font-size: 10;
-    color: #7e8497;
+    font-size: 9;
+    color: #7e8598;
 }
 
 .target-box {
-    height: 54px;
-    background-color: #0b0c0f;
-    border-color: #2a2e3a;
+    height: 36px;
+    background-color: #0b0c10;
+    border-color: #2b303d;
     border-width: 1px;
-    border-radius: 8px;
+    border-radius: 7px;
 }
 
 .target-text {
-    font-size: 16;
+    font-size: 12;
     font-weight: bold;
     color: #ffb13d;
 }
 
 .help-text {
     text-wrap: true;
-    font-size: 10;
-    color: #7e8497;
+    font-size: 9;
+    color: #777e91;
 }
 
-/* ---- Footer ------------------------------------------------------------------------------- */
+/* ---- Footer & Window Resize Handle -------------------------------------------------------- */
 
 .status {
-    font-size: 11;
+    font-size: 10;
     color: #8a90a2;
 }
 
 .version {
     font-size: 10;
     color: #565c6e;
+}
+
+.zoom-btn {
+    width: 20px;
+    height: 18px;
+    background-color: #191b22;
+    border-color: #2f3342;
+    border-width: 1px;
+    border-radius: 4px;
+    child-left: 1s;
+    child-right: 1s;
+    child-top: 1s;
+    child-bottom: 1s;
+}
+
+.zoom-btn.zoom-reset {
+    width: 28px;
+}
+
+.zoom-btn label {
+    font-size: 9;
+    font-weight: bold;
+    color: #9aa1b4;
+}
+
+.zoom-btn:hover {
+    background-color: #262a36;
+    border-color: #ffb13d;
+}
+
+.zoom-btn:hover label {
+    color: #f4f5f9;
+}
+
+resize-handle {
+    color: #4f5568;
+    cursor: nwse-resize;
+}
+
+resize-handle:hover,
+resize-handle:active {
+    color: #ffb13d;
 }
