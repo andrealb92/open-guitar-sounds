@@ -17,6 +17,10 @@
 //! thread. [`TestSignal::render`] never allocates, locks or does IO. A new
 //! [`WavClip`] reaches the audio thread through a bounded channel and the old
 //! one is sent back, so no buffer is ever freed on the audio thread.
+//!
+//! Decoding a WAV file is file IO and takes time proportional to its length,
+//! so [`spawn_wav_decode`] runs it on a worker thread and the editor reads the
+//! result from a channel on its own tick instead of blocking the UI.
 
 use ogs_dsp::biquad::{Biquad, BiquadKind};
 use ogs_dsp::pluck::{Noise, PluckStyle, PluckedString};
@@ -608,11 +612,12 @@ impl WavClip {
 }
 
 /// Why a WAV file could not be used. The editor turns each variant into a
-/// localized message; `Io` keeps the underlying error text as detail.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// localized message; the underlying hound error text is never shown, because
+/// it is English only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WavError {
     /// Not readable as WAV (missing file, permissions, corrupt data).
-    Io(String),
+    Io,
     /// Zero channels or a zero sample rate.
     InvalidHeader,
     UnsupportedBitDepth,
@@ -626,31 +631,60 @@ impl WavError {
     /// i18n key of the message shown in the status line.
     pub fn message_key(&self) -> &'static str {
         match self {
-            WavError::Io(_) => "wav_error",
+            WavError::Io => "wav_error_io",
             WavError::InvalidHeader => "wav_error_header",
             WavError::UnsupportedBitDepth => "wav_error_bits",
             WavError::Empty => "wav_error_empty",
             WavError::TooLarge => "wav_error_too_large",
         }
     }
-
-    /// Text for the `{error}` placeholder of the `wav_error` message.
-    pub fn detail(&self) -> &str {
-        match self {
-            WavError::Io(detail) => detail,
-            _ => "",
-        }
-    }
 }
 
-fn io_error(e: hound::Error) -> WavError {
-    WavError::Io(e.to_string())
+/// Result of a background WAV decode, read by the editor tick.
+#[derive(Debug)]
+pub enum WavLoadResult {
+    Loaded(WavClip),
+    Failed(WavError),
+}
+
+/// Decodes `path` on a worker thread and returns the channel that delivers the
+/// result.
+///
+/// The editor calls this from its message handler and polls the channel on the
+/// tick, so the file IO and the decoding never block the UI. The thread is
+/// detached: it exits after sending, and a receiver that is gone (window closed
+/// or another file picked) makes the send fail without blocking the worker.
+/// The channel holds one message, so a result the editor no longer wants is
+/// dropped by the worker.
+pub fn spawn_wav_decode(path: std::path::PathBuf) -> crossbeam_channel::Receiver<WavLoadResult> {
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    let worker_tx = tx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("ogs-wav-decode".into())
+        .spawn(move || {
+            let result = match decode_wav(&path) {
+                Ok(clip) => WavLoadResult::Loaded(clip),
+                Err(e) => WavLoadResult::Failed(e),
+            };
+            let _ = worker_tx.send(result);
+        });
+    if spawned.is_err() {
+        // No thread available: report a load error instead of decoding inline
+        // and freezing the editor.
+        let _ = tx.send(WavLoadResult::Failed(WavError::Io));
+    }
+    // Dropping the spare sender leaves the worker as the only sender, so the
+    // receiver sees a disconnect if the worker ends without a message.
+    drop(tx);
+    rx
 }
 
 /// Decodes a WAV file to mono `f32`, averaging the channels. Supports 8 to 32
-/// bit integer and 32-bit float files. Runs on the UI thread.
+/// bit integer and 32-bit float files. Does file IO and allocates: call it from
+/// a background thread (see [`spawn_wav_decode`]), never from the UI tick or
+/// the audio thread.
 pub fn decode_wav(path: &std::path::Path) -> Result<WavClip, WavError> {
-    let reader = hound::WavReader::open(path).map_err(io_error)?;
+    let reader = hound::WavReader::open(path).map_err(|_| WavError::Io)?;
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -691,7 +725,7 @@ fn decode_wav_reader<R: std::io::Read>(
     match spec.sample_format {
         hound::SampleFormat::Float => {
             for s in reader.samples::<f32>() {
-                let v = s.map_err(io_error)?;
+                let v = s.map_err(|_| WavError::Io)?;
                 if !push(if v.is_finite() { v } else { 0.0 }, &mut samples) {
                     break;
                 }
@@ -703,7 +737,7 @@ fn decode_wav_reader<R: std::io::Read>(
             }
             let scale = 1.0 / (1u64 << (spec.bits_per_sample - 1)) as f32;
             for s in reader.samples::<i32>() {
-                let v = s.map_err(io_error)?;
+                let v = s.map_err(|_| WavError::Io)?;
                 if !push(v as f32 * scale, &mut samples) {
                     break;
                 }
@@ -838,10 +872,17 @@ impl TestSignal {
             Source::Clip => match self.clip.as_deref() {
                 Some(clip) if !clip.samples.is_empty() => {
                     let len = clip.samples.len();
+                    let len_f = len as f64;
                     let step = (clip.sample_rate / self.host_rate) as f64;
                     for sample in out.iter_mut() {
-                        if self.clip_pos >= len as f64 || !self.clip_pos.is_finite() {
+                        if !self.clip_pos.is_finite() {
                             self.clip_pos = 0.0;
+                        }
+                        // Carry the overshoot past the loop point instead of
+                        // restarting at zero, so a step that does not divide the
+                        // clip length keeps its phase across loops.
+                        while self.clip_pos >= len_f {
+                            self.clip_pos -= len_f;
                         }
                         let i = self.clip_pos as usize;
                         let frac = (self.clip_pos - i as f64) as f32;
@@ -980,6 +1021,30 @@ mod tests {
     }
 
     #[test]
+    fn clip_loop_carries_the_overshoot() {
+        let mut t = TestSignal::new();
+        t.prepare(48_000.0);
+        // 36 kHz into a 48 kHz host: 0.75 clip samples per host sample, so the
+        // read position never lands exactly on the loop point.
+        let clip = WavClip {
+            name: "ramp.wav".into(),
+            samples: vec![0.0, 1.0, 2.0, 3.0],
+            sample_rate: 36_000.0,
+            truncated: false,
+        };
+        assert!(t.swap_clip(Box::new(clip)).is_none());
+        t.set_state(true, Source::Clip);
+        let mut buf = [0.0f32; 8];
+        t.render(&mut buf);
+        // Positions 0, 0.75, 1.5, 2.25, 3.0, 3.75, then 4.5 - 4 = 0.5 and
+        // 1.25, instead of restarting at 0.0 and drifting every loop.
+        let expected = [0.0, 0.75, 1.5, 2.25, 3.0, 0.75, 0.5, 1.25];
+        for (got, want) in buf.iter().zip(expected) {
+            assert!((got - want).abs() < 1e-6, "{buf:?}");
+        }
+    }
+
+    #[test]
     fn source_index_round_trips() {
         for i in 0..PATTERNS.len() {
             assert_eq!(Source::from_index(i as u32), Source::Pattern(i));
@@ -1050,7 +1115,7 @@ mod tests {
     #[test]
     fn every_wav_error_has_a_translated_message() {
         let errors = [
-            WavError::Io("x".into()),
+            WavError::Io,
             WavError::InvalidHeader,
             WavError::UnsupportedBitDepth,
             WavError::Empty,
@@ -1066,9 +1131,8 @@ mod tests {
     #[test]
     fn decode_rejects_missing_and_empty_files() {
         let missing = decode_wav(std::path::Path::new("/definitely/not/here.wav")).unwrap_err();
-        assert!(matches!(missing, WavError::Io(_)));
-        assert_eq!(missing.message_key(), "wav_error");
-        assert!(!missing.detail().is_empty());
+        assert_eq!(missing, WavError::Io);
+        assert_eq!(missing.message_key(), "wav_error_io");
         let spec = hound::WavSpec {
             channels: 1,
             sample_rate: 48_000,
@@ -1079,5 +1143,44 @@ mod tests {
         let result = decode_wav(&path);
         let _ = std::fs::remove_file(&path);
         assert_eq!(result.unwrap_err(), WavError::Empty);
+    }
+
+    #[test]
+    fn background_decode_delivers_the_clip_through_the_channel() {
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let path = write_wav(spec, &[vec![0.5, 0.5], vec![-0.5, -0.5]]);
+        let rx = spawn_wav_decode(path.clone());
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("worker result");
+        let _ = std::fs::remove_file(&path);
+        let WavLoadResult::Loaded(clip) = result else {
+            panic!("expected a decoded clip, got {result:?}");
+        };
+        assert_eq!(clip.samples.len(), 2);
+        assert_eq!(clip.sample_rate, 48_000.0);
+        assert!(!clip.truncated);
+        assert!(clip.name.ends_with(".wav"));
+        for (got, want) in clip.samples.iter().zip([0.5, -0.5]) {
+            assert!((got - want).abs() < 1e-3, "{:?}", clip.samples);
+        }
+    }
+
+    #[test]
+    fn background_decode_reports_errors_through_the_channel() {
+        let rx = spawn_wav_decode(std::path::PathBuf::from("/definitely/not/here.wav"));
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("worker result");
+        let WavLoadResult::Failed(error) = result else {
+            panic!("expected a load error, got {result:?}");
+        };
+        assert_eq!(error, WavError::Io);
+        assert_eq!(error.message_key(), "wav_error_io");
     }
 }

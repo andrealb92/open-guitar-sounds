@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use crate::i18n::{tr, Lang};
 use crate::params::OgsParams;
-use crate::test_signal::{decode_wav, Source, PATTERNS};
+use crate::test_signal::{spawn_wav_decode, Source, WavClip, WavLoadResult, PATTERNS};
 use crate::ui;
 use crate::ui::board_canvas::{
     slot_at_scaled_point, DeckVisualState, JackSocket, PedalboardDeck, PowerSupplyPlate,
@@ -73,6 +73,9 @@ pub struct Data {
     drag_hover_slot: Option<usize>,
     /// Rendered bounds of the pedalboard deck for DPI-independent drag hit-testing.
     deck_bounds: Arc<Mutex<(f32, f32, f32, f32)>>,
+    /// Result channel of a WAV decode running on a worker thread, polled on
+    /// the tick so decoding never blocks the editor.
+    wav_load: Option<crossbeam_channel::Receiver<WavLoadResult>>,
 }
 
 #[derive(Clone, Debug)]
@@ -219,6 +222,7 @@ impl Model for Data {
                 while let Ok(old) = self.shared.old_clip_rx.try_recv() {
                     drop(old);
                 }
+                self.poll_wav_load();
                 self.test_playing = self.shared.test_playing.load(Ordering::Relaxed);
                 // Persist the MIDI map only when it changed (learn, preset load
                 // or Program Change); the plugin also saves it on unload.
@@ -408,42 +412,15 @@ impl Model for Data {
             UiMsg::TestPrev => self.step_test_source(-1),
             UiMsg::TestNext => self.step_test_source(1),
             UiMsg::TestLoadWav => {
-                let lang = self.params.language.value();
                 let Some(path) = rfd::FileDialog::new()
                     .add_filter("WAV", &["wav", "WAV"])
                     .pick_file()
                 else {
                     return;
                 };
-                match decode_wav(&path) {
-                    Ok(clip) => {
-                        let key = if clip.truncated {
-                            "wav_truncated"
-                        } else {
-                            "wav_loaded"
-                        };
-                        let status = tr(lang, key)
-                            .replace("{name}", &clip.name)
-                            .replace("{seconds}", &format!("{:.0}", clip.seconds()));
-                        let name = clip.name.clone();
-                        // Only the editor sends clips: dropping one that the
-                        // audio thread has not taken yet leaves room for this one.
-                        drop(self.shared.clip_rx.try_recv());
-                        if self.shared.clip_tx.try_send(Box::new(clip)).is_ok() {
-                            *self.shared.clip_name.lock() = Some(name);
-                            self.shared
-                                .test_source
-                                .store(Source::Clip.index(), Ordering::Relaxed);
-                            self.shared.test_playing.store(true, Ordering::Relaxed);
-                            self.test_playing = true;
-                            self.refresh_test_label(lang);
-                            self.status = status;
-                        }
-                    }
-                    Err(e) => {
-                        self.status = tr(lang, e.message_key()).replace("{error}", e.detail())
-                    }
-                }
+                // Decode on a worker thread: the tick polls the result, so a
+                // long, high-sample-rate file never freezes the editor.
+                self.wav_load = Some(spawn_wav_decode(path));
             }
             UiMsg::ZoomOut => {
                 let next = clamp_scale(cx.user_scale_factor() - 0.1);
@@ -492,6 +469,78 @@ impl Data {
             self.status = tr(lang, "test_playing").replace("{name}", &self.test_label);
         }
     }
+
+    /// Applies a finished background WAV decode, if the worker posted one.
+    /// Called on the tick; never blocks.
+    fn poll_wav_load(&mut self) {
+        let Some(rx) = self.wav_load.as_ref() else {
+            return;
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(crossbeam_channel::TryRecvError::Empty) => return,
+            // The worker ended without sending (it panicked); stop polling.
+            Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                self.wav_load = None;
+                return;
+            }
+        };
+        self.wav_load = None;
+        self.apply_wav_load(result);
+    }
+
+    /// Publishes a decoded clip to the audio thread or shows the localized
+    /// error. The language is read now, not when the file was picked, so a
+    /// language change during the decode still applies.
+    fn apply_wav_load(&mut self, result: WavLoadResult) {
+        let lang = self.params.language.value();
+        let status = wav_status(lang, &result);
+        match result {
+            WavLoadResult::Loaded(clip) => {
+                let name = clip.name.clone();
+                if publish_clip(self.shared.as_ref(), clip) {
+                    *self.shared.clip_name.lock() = Some(name);
+                    self.shared
+                        .test_source
+                        .store(Source::Clip.index(), Ordering::Relaxed);
+                    self.shared.test_playing.store(true, Ordering::Relaxed);
+                    self.test_playing = true;
+                    self.refresh_test_label(lang);
+                    self.status = status;
+                }
+            }
+            WavLoadResult::Failed(_) => self.status = status,
+        }
+    }
+}
+
+/// Localized status line for a finished WAV load. Loads reuse the existing
+/// `wav_loaded` and `wav_truncated` messages; errors reuse their own keys.
+fn wav_status(lang: i32, result: &WavLoadResult) -> String {
+    match result {
+        WavLoadResult::Loaded(clip) => {
+            let key = if clip.truncated {
+                "wav_truncated"
+            } else {
+                "wav_loaded"
+            };
+            tr(lang, key)
+                .replace("{name}", &clip.name)
+                .replace("{seconds}", &format!("{:.0}", clip.seconds()))
+        }
+        WavLoadResult::Failed(e) => tr(lang, e.message_key()).to_string(),
+    }
+}
+
+/// Hands `clip` to the audio thread, replacing one that is still queued.
+/// Returns false when the queue stayed full, so the caller leaves the previous
+/// test source untouched.
+fn publish_clip(shared: &SharedState, clip: WavClip) -> bool {
+    // Only the editor sends clips: dropping one that the audio thread has not
+    // taken yet leaves room for this one, and it is freed here rather than on
+    // the audio thread.
+    drop(shared.clip_rx.try_recv());
+    shared.clip_tx.try_send(Box::new(clip)).is_ok()
 }
 
 /// Stops the test signal when the editor closes, so the live input is never
@@ -1025,6 +1074,7 @@ pub fn create(
             dragging_from: None,
             drag_hover_slot: None,
             deck_bounds: deck_bounds.clone(),
+            wav_load: None,
         }
         .build(cx);
         StopTestSignalOnClose(shared.clone()).build(cx);
@@ -2058,6 +2108,7 @@ fn footer(cx: &mut Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_signal::WavError;
     use ogs_core::board::{BoardSlot, PedalKind};
 
     fn board_with(kinds: &[PedalKind]) -> Board {
@@ -2256,6 +2307,62 @@ mod tests {
         assert!(shared.test_playing.load(Ordering::Relaxed));
         drop(guard);
         assert!(!shared.test_playing.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn wav_status_reuses_the_existing_messages_in_every_language() {
+        let clip = WavClip {
+            name: "di.wav".into(),
+            samples: vec![0.0; 48_000],
+            sample_rate: 48_000.0,
+            truncated: false,
+        };
+        let loaded = WavLoadResult::Loaded(clip);
+        assert_eq!(
+            wav_status(0, &loaded),
+            "Test signal: di.wav (1 s), looping."
+        );
+        assert_eq!(
+            wav_status(1, &loaded),
+            "Sinal de teste: di.wav (1 s), em loop."
+        );
+        assert_eq!(
+            wav_status(2, &loaded),
+            "Señal de prueba: di.wav (1 s), en bucle."
+        );
+
+        let truncated = WavLoadResult::Loaded(WavClip {
+            name: "di.wav".into(),
+            samples: vec![0.0; 48_000],
+            sample_rate: 48_000.0,
+            truncated: true,
+        });
+        assert_eq!(
+            wav_status(0, &truncated),
+            "Test signal: di.wav, first 1 s only, looping."
+        );
+
+        let failed = WavLoadResult::Failed(WavError::Io);
+        assert_eq!(wav_status(1, &failed), "Não foi possível abrir o WAV.");
+        assert_eq!(wav_status(2, &failed), "No se pudo abrir el WAV.");
+    }
+
+    #[test]
+    fn decoded_clip_replaces_the_queued_one_and_reaches_the_audio_thread() {
+        let shared = SharedState::default();
+        assert!(publish_clip(&shared, wav_clip("first")));
+        assert!(publish_clip(&shared, wav_clip("second")));
+        assert_eq!(shared.clip_rx.try_recv().unwrap().name, "second");
+        assert!(shared.clip_rx.try_recv().is_err());
+    }
+
+    fn wav_clip(name: &str) -> WavClip {
+        WavClip {
+            name: name.to_string(),
+            samples: vec![0.25; 16],
+            sample_rate: 48_000.0,
+            truncated: false,
+        }
     }
 
     #[test]
