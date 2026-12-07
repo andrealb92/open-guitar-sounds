@@ -3,6 +3,11 @@
 //! move when the DSP output changes. To update the references after an intentional sound change,
 //! run `OGS_PRINT_GOLDEN=1 cargo test -p ogs-pedals --test render_golden -- --nocapture` and paste
 //! the printed values into `GOLDEN`.
+//!
+//! The references were calibrated on macOS. CI runs this test on Linux, macOS and Windows, so a
+//! passing run on all three platforms is the cross-platform confirmation for the tolerances below.
+
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ogs_pedals::factory::make_default_board;
 
@@ -11,9 +16,12 @@ const SECONDS: f32 = 2.0;
 /// Samples per RMS block (100 ms at 48 kHz), giving 20 blocks for the 2 s render.
 const BLOCK: usize = 4800;
 
-/// Relative tolerance for the level metrics (`rms`, `peak`, per-block RMS), with an absolute floor
-/// for near-silent blocks. The board output is saturated, so these barely move across platforms
-/// and the tight bound is kept.
+/// Output level where the cabinet simulation hard-clips (`clamp(-2.0, 2.0)` in the cab wrapper).
+const CLIP_RAIL: f32 = 2.0;
+
+/// Relative tolerance for the level metrics (`rms`, `rail_fraction`, per-block RMS), with an
+/// absolute floor for near-silent blocks. The board output is saturated, so these barely move
+/// across platforms and the tight bound is kept.
 const REL_TOL: f32 = 2e-3;
 const ABS_TOL: f32 = 1e-5;
 
@@ -22,15 +30,20 @@ const ABS_TOL: f32 = 1e-5;
 /// This metric depends on the exact waveform shape of a clipped signal, so it is the most sensitive
 /// to floating-point differences between platforms: the references were calibrated on macOS
 /// (aarch64), while Linux and Windows (x86_64) use a different libm (`sin`, `exp`, `tanh`) and
-/// different FMA and vectorization choices. The first CI run on those platforms deviated by about
-/// 0.2% (0.5181 vs 0.5193, 0.5298 vs 0.5287). 2% leaves roughly a 10x margin over that, and is
-/// still far below any audible or behavioural change: a real change to a pedal parameter or to the
-/// DSP shifts this metric by several percent or more.
+/// different FMA and vectorization choices. CI on Linux and Windows deviated by about 0.2%
+/// (0.5181 vs 0.5193, 0.5298 vs 0.5287), and the same bound is confirmed by every run on the three
+/// platforms. 2% leaves roughly a 10x margin over that, and is still far below any audible or
+/// behavioural change: a real change to a pedal parameter or to the DSP shifts this metric by
+/// several percent or more.
 const DIFF_REL_TOL: f32 = 2e-2;
 
 struct Golden {
     rms: f32,
-    peak: f32,
+    /// Fraction of output samples the cabinet simulation clips to the [`CLIP_RAIL`] rail. The
+    /// default board is driven hard enough that about 95% of the signal is clipped, so this says
+    /// how much of the render is actually hard-clipped. The previous `peak` check only reported
+    /// that clipping happens at all, because the peak saturates at the rail.
+    rail_fraction: f32,
     block_rms: [f32; 20],
     /// RMS of the first difference per block: sensitive to waveform shape even when the board
     /// output is saturated and plain RMS barely moves.
@@ -39,7 +52,8 @@ struct Golden {
 
 const GOLDEN: Golden = Golden {
     rms: 1.964829,
-    peak: 2.0,
+    // 90934 of the 96000 samples sit on the rail.
+    rail_fraction: 0.947_229_15,
     block_rms: [
         1.9563034, 1.973537, 1.9658192, 1.9493021, 1.96917, 1.9576983, 1.9713012, 1.9582188,
         1.966884, 1.971321, 1.9589921, 1.9767878, 1.9514557, 1.9650536, 1.9724394, 1.9603728,
@@ -80,19 +94,30 @@ fn close(actual: f32, expected: f32, rel_tol: f32) -> bool {
     (actual - expected).abs() <= ABS_TOL.max(expected.abs() * rel_tol)
 }
 
-fn write_wav(path: &std::path::Path, sig: &[f32]) {
-    let spec = hound::WavSpec {
-        channels: 1,
-        sample_rate: SAMPLE_RATE as u32,
-        bits_per_sample: 16,
-        sample_format: hound::SampleFormat::Int,
+/// Writes the render as a 16-bit mono WAV.
+///
+/// Errors are returned instead of panicking: the WAV is only kept for listening and the metric
+/// assertions do not depend on it.
+fn write_wav(path: &std::path::Path, sig: &[f32]) -> hound::Result<()> {
+    let write = || -> hound::Result<()> {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: SAMPLE_RATE as u32,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut w = hound::WavWriter::create(path, spec)?;
+        for s in sig {
+            w.write_sample((s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)?;
+        }
+        w.finalize()
     };
-    let mut w = hound::WavWriter::create(path, spec).expect("create wav in temp dir");
-    for s in sig {
-        w.write_sample((s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)
-            .expect("write sample");
+    let result = write();
+    if result.is_err() {
+        // Do not leave a truncated file behind.
+        let _ = std::fs::remove_file(path);
     }
-    w.finalize().expect("finalize wav");
+    result
 }
 
 #[test]
@@ -104,19 +129,27 @@ fn render_offline_golden() {
 
     assert!(sig.iter().all(|s| s.is_finite()), "output has NaN/Inf");
 
-    // Keep a render for listening, outside the repository tree.
-    let path = std::env::temp_dir().join("ogs_board_golden.wav");
-    write_wav(&path, &sig);
+    // Keep a render for listening, outside the repository tree. The name is unique per process
+    // and run, so concurrent test runs do not overwrite each other, and a failed write (read-only
+    // temp directory, for example) must not fail the metric assertions below.
+    static WAV_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let run = WAV_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let path =
+        std::env::temp_dir().join(format!("ogs_board_golden_{}_{run}.wav", std::process::id()));
+    if let Err(err) = write_wav(&path, &sig) {
+        eprintln!("golden wav not written to {}: {err}", path.display());
+    }
 
     let total_rms = rms(&sig);
-    let peak = sig.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+    let clipped = sig.iter().filter(|s| s.abs() >= CLIP_RAIL).count();
+    let rail_fraction = (clipped as f64 / sig.len() as f64) as f32;
     let blocks: Vec<f32> = sig.chunks(BLOCK).map(rms).collect();
     let diffs: Vec<f32> = sig.chunks(BLOCK).map(diff_rms).collect();
     assert_eq!(blocks.len(), GOLDEN.block_rms.len());
 
     if std::env::var_os("OGS_PRINT_GOLDEN").is_some() {
         eprintln!(
-            "rms: {total_rms:?}\npeak: {peak:?}\nblock_rms: {blocks:?}\nblock_diff_rms: {diffs:?}"
+            "rms: {total_rms:?}\nrail_fraction: {rail_fraction:?}\nblock_rms: {blocks:?}\nblock_diff_rms: {diffs:?}"
         );
     }
 
@@ -134,7 +167,12 @@ fn render_offline_golden() {
     };
 
     check("rms".to_string(), total_rms, GOLDEN.rms, REL_TOL);
-    check("peak".to_string(), peak, GOLDEN.peak, REL_TOL);
+    check(
+        "rail_fraction".to_string(),
+        rail_fraction,
+        GOLDEN.rail_fraction,
+        REL_TOL,
+    );
     for (i, (a, e)) in blocks.iter().zip(GOLDEN.block_rms.iter()).enumerate() {
         check(format!("block {i} rms"), *a, *e, REL_TOL);
     }

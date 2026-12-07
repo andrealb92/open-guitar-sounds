@@ -165,8 +165,9 @@ const CONFIG_SUBDIR: &str = "open-guitar-sounds";
 /// Pure so it can be tested without touching the real environment. `os` is a
 /// value of [`std::env::consts::OS`]. Linux (and any other Unix) honors an
 /// absolute `XDG_CONFIG_HOME`, then `~/.config`; macOS uses
-/// `~/Library/Application Support`; Windows uses `%APPDATA%`, then
-/// `%USERPROFILE%\AppData\Roaming`.
+/// `~/Library/Application Support`; Windows uses an absolute `%APPDATA%`, then
+/// `%USERPROFILE%\AppData\Roaming`. Empty and relative environment values fall
+/// back to the home directory on every platform.
 fn config_dir_from(
     os: &str,
     xdg_config_home: Option<std::ffi::OsString>,
@@ -177,7 +178,9 @@ fn config_dir_from(
     let non_empty = |v: Option<std::ffi::OsString>| v.filter(|v| !v.is_empty()).map(PathBuf::from);
     let home = home.filter(|h| !h.as_os_str().is_empty());
     match os {
-        "windows" => non_empty(appdata).or_else(|| home.map(|h| h.join("AppData").join("Roaming"))),
+        "windows" => non_empty(appdata)
+            .filter(|p| p.is_absolute())
+            .or_else(|| home.map(|h| h.join("AppData").join("Roaming"))),
         "macos" => home.map(|h| h.join("Library").join("Application Support")),
         _ => non_empty(xdg_config_home)
             .filter(|p| p.is_absolute())
@@ -800,15 +803,28 @@ impl SharedState {
 
     /// Picks the file to read: the current path, or the legacy one when only
     /// that exists.
-    fn midi_map_read_path() -> Option<std::path::PathBuf> {
-        let current = Self::midi_map_path();
+    ///
+    /// Split out from [`Self::midi_map_read_path`] so the precedence can be
+    /// tested with temporary paths instead of the real environment. When
+    /// neither file exists the current path is returned, so a later write
+    /// creates the file at the new location.
+    fn midi_map_read_path_from(
+        current: Option<std::path::PathBuf>,
+        legacy: Option<std::path::PathBuf>,
+    ) -> Option<std::path::PathBuf> {
         if let Some(path) = current.as_ref().filter(|p| p.exists()) {
             return Some(path.clone());
         }
-        match Self::legacy_midi_map_path() {
+        match legacy {
             Some(legacy) if legacy.exists() => Some(legacy),
             _ => current,
         }
+    }
+
+    /// Picks the file to read: the current path, or the legacy one when only
+    /// that exists. A stale legacy file is ignored once the current one exists.
+    fn midi_map_read_path() -> Option<std::path::PathBuf> {
+        Self::midi_map_read_path_from(Self::midi_map_path(), Self::legacy_midi_map_path())
     }
 
     fn load_midi_map_from_disk(&self) {
@@ -924,15 +940,15 @@ impl SharedState {
     /// write is retried after [`MIDI_MAP_SAVE_RETRY_TICKS`] ticks instead of on
     /// every tick.
     pub fn save_midi_map_if_dirty(&self) -> bool {
-        // Fast path for the UI tick: no `HOME` lookup or allocation while the
-        // map is unchanged.
+        // Fast path for the UI tick: no platform config directory lookup or
+        // allocation while the map is unchanged.
         if !self.midi_map_dirty.load(Ordering::Relaxed) {
             return false;
         }
         match Self::midi_map_path() {
             Some(path) => self.save_midi_map_if_dirty_with(&path, true),
             None => {
-                // No home directory: keep the change pending and retry later.
+                // No config directory: keep the change pending and retry later.
                 self.midi_map_retry_ticks
                     .store(MIDI_MAP_SAVE_RETRY_TICKS, Ordering::Relaxed);
                 false
@@ -1353,14 +1369,54 @@ mod tests {
 
     #[test]
     fn config_dir_windows_uses_appdata() {
-        let dir = config_dir_from("windows", None, home("C:/Users/u"), os("C:/Roam"));
-        assert_eq!(dir, Some("C:/Roam".into()));
-        let dir = config_dir_from("windows", None, home("C:/Users/u"), None);
-        assert_eq!(
-            dir,
-            Some(std::path::Path::new("C:/Users/u/AppData/Roaming").into())
-        );
+        // `is_absolute` follows the host platform, so build a path that is
+        // absolute on it.
+        let appdata = if cfg!(windows) { "C:/Roam" } else { "/Roam" };
+        let dir = config_dir_from("windows", None, home("C:/Users/u"), os(appdata));
+        assert_eq!(dir, Some(appdata.into()));
+        // Empty and relative values are ignored, like `XDG_CONFIG_HOME` on Linux.
+        let fallback = || Some(std::path::Path::new("C:/Users/u/AppData/Roaming").into());
+        let dir = config_dir_from("windows", None, home("C:/Users/u"), os(""));
+        assert_eq!(dir, fallback());
+        let dir = config_dir_from("windows", None, home("C:/Users/u"), os("rel"));
+        assert_eq!(dir, fallback());
+        // APPDATA alone is enough; a relative value without a home fails.
+        assert_eq!(config_dir_from("windows", None, None, os("rel")), None);
         assert_eq!(config_dir_from("windows", None, None, os("")), None);
+    }
+
+    #[test]
+    fn midi_map_read_path_prefers_the_current_location() {
+        let dir = temp_dir("read-path");
+        let current = dir.join("current").join("midi-map.json");
+        let legacy = dir.join("legacy").join("midi-map.json");
+
+        // Neither file exists: the current path is returned for a later write.
+        assert_eq!(
+            SharedState::midi_map_read_path_from(Some(current.clone()), Some(legacy.clone())),
+            Some(current.clone())
+        );
+
+        // Only the legacy file exists: it is used.
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        std::fs::write(&legacy, "{}").unwrap();
+        assert_eq!(
+            SharedState::midi_map_read_path_from(Some(current.clone()), Some(legacy.clone())),
+            Some(legacy.clone())
+        );
+
+        // Both exist: the new location wins and the stale legacy file is ignored.
+        std::fs::create_dir_all(current.parent().unwrap()).unwrap();
+        std::fs::write(&current, "{}").unwrap();
+        assert_eq!(
+            SharedState::midi_map_read_path_from(Some(current.clone()), Some(legacy.clone())),
+            Some(current.clone())
+        );
+
+        // No paths at all.
+        assert_eq!(SharedState::midi_map_read_path_from(None, None), None);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     use ogs_core::board::Board;
