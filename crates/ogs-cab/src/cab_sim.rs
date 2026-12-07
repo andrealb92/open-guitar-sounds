@@ -28,7 +28,8 @@ impl PreparedIr {
     ///
     /// The resampler input is capped to the source frames that can still reach the
     /// output, so a long low-rate IR cannot expand into a much larger buffer at a high
-    /// target rate.
+    /// target rate. The tail is faded whenever frames are dropped, before or after
+    /// resampling.
     ///
     /// Allocates: call it from a non-audio thread.
     pub fn new(ir: &IrData, target_sr: u32) -> Result<Self, String> {
@@ -42,9 +43,16 @@ impl PreparedIr {
         // same limit as the WAV loader, so it cannot exceed what loading already cost.
         let source = ir.sanitized_source();
         let (capped, truncated) = source.capped_for_resample(MAX_IR_SAMPLES, target_sr);
-        let ir = capped
-            .resample_linear(target_sr)
-            .capped(MAX_IR_SAMPLES, truncated);
+        let resampled = capped.resample_linear(target_sr);
+        // A capped source always lost its tail, so it always needs the fade. A source
+        // that fits can still resample to a few frames past the cap (171 frames at
+        // 8 kHz become 4104 at 192 kHz); `sanitized` fades whenever it has to cut the
+        // resampled buffer, which keeps the truncation contract in one place.
+        let ir = if truncated {
+            resampled.capped(MAX_IR_SAMPLES, true)
+        } else {
+            resampled.sanitized(MAX_IR_SAMPLES)
+        };
         if ir.samples.is_empty() {
             return Err("empty IR".to_string());
         }
@@ -397,6 +405,24 @@ mod tests {
     }
 
     #[test]
+    fn resampled_ir_at_the_cap_boundary_is_faded() {
+        // 171 frames at 8 kHz resample to 4104 frames at 192 kHz, so the source is
+        // not pre-capped but the resampled buffer still has to be cut. The cut must
+        // fade instead of ending on a hard step.
+        let ir = IrData {
+            samples: vec![1.0; 171],
+            sample_rate: 8_000,
+            name: "boundary".to_string(),
+        };
+        let prepared = PreparedIr::new(&ir, 192_000).expect("prepare");
+        assert_eq!(prepared.ir.len(), 4096);
+        // Constant input, so a hard cut would leave 1.0 at the last sample.
+        assert!(prepared.ir[3968] > 0.99);
+        assert!(prepared.ir[4095].abs() < 0.05);
+        assert!(prepared.ir[4095] < prepared.ir[4080]);
+    }
+
+    #[test]
     fn repeated_sample_rate_changes_preserve_the_ir_tail() {
         // The impulse sits inside the 48 kHz cap but outside the cap that an
         // intermediate 96 kHz prepare would keep if it resampled the already
@@ -414,7 +440,9 @@ mod tests {
         cab.prepare(48_000.0);
 
         assert_eq!(cab.sr, 48_000.0);
-        assert_eq!(cab.ir.len(), MAX_IR_SAMPLES);
+        // Literal on purpose: deriving it from `MAX_IR_SAMPLES` would keep passing
+        // if the constant changed.
+        assert_eq!(cab.ir.len(), 4096);
         assert!(
             (cab.ir[3000] - 1.0).abs() < 1e-3,
             "IR tail lost after two rate changes: {}",

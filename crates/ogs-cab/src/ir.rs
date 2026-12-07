@@ -80,6 +80,11 @@ impl IrData {
     /// Returns a copy that is safe to convolve with: non-finite samples become 0 and
     /// the length is capped at `max_len` samples. A truncated IR gets a short fade-out
     /// so the cut does not click. IRs already within the limit are left unchanged.
+    ///
+    /// This is also the cap applied after resampling, so the fade contract for both
+    /// source-rate and resampled buffers lives here. A source that was already capped
+    /// before resampling forces the fade through `capped` because the resampled
+    /// length can land exactly on the cap.
     pub fn sanitized(&self, max_len: usize) -> Self {
         self.capped(max_len, self.samples.len() > max_len)
     }
