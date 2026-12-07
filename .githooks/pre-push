@@ -13,7 +13,7 @@ refs_seen=0
 needs_check=0
 
 if [ ! -t 0 ]; then
-    while read -r local_ref local_sha remote_ref remote_sha || [ -n "${local_ref:-}" ]; do
+    while read -r local_ref local_sha remote_ref remote_sha; do
         # Ignore blank or malformed lines: they carry no ref to check.
         [ -n "$local_sha" ] || continue
         refs_seen=$((refs_seen + 1))

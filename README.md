@@ -113,10 +113,11 @@ cargo test --workspace
 
 CI runs these checks, plus a release build, on Linux, macOS and Windows for pushes to `main` and for
 pull requests (see `.github/workflows/ci.yml`); a separate job runs `cargo deny check`, and a small
-job runs `tools/test-hooks.sh` to check the commit-message hook. The
+job runs `tools/test-hooks.sh` to check the git hooks. The
 repository also ships optional local hooks: a `pre-push` hook that mirrors the three checks above
-and aborts the push if any of them fails, and a `commit-msg` hook that removes AI co-author and
-session trailers from commit messages. Enable both once per clone:
+and aborts the push if any of them fails (it checks the working tree, and branch deletions and tag
+pushes skip the checks), and a `commit-msg` hook that removes AI co-author and session trailers from
+commit messages. Enable both once per clone:
 
 ```bash
 ./tools/install-hooks.sh

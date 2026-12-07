@@ -67,9 +67,13 @@ EOF
 chmod +x "$stub/cargo"
 
 log="$tmp/cargo.log"
+expected_log="$tmp/cargo.expected"
 zero=0000000000000000000000000000000000000000
 sha=1111111111111111111111111111111111111111
 other=2222222222222222222222222222222222222222
+all_checks='fmt --all -- --check
+clippy --workspace --all-targets -- -D warnings
+test --workspace'
 
 # Run the hook with one argument per stdin ref line. No arguments means empty
 # stdin, as git provides when the hook is run by hand.
@@ -85,7 +89,7 @@ run_hook() {
 
 run_push() {
     name=$1
-    expected_calls=$2
+    expected=$2
     shift 2
     fail_stage=
     : > "$log"
@@ -94,40 +98,53 @@ run_push() {
     else
         status=$?
     fi
-    calls=$(awk 'END { print NR }' "$log")
     if [ "$status" -ne 0 ]; then
         echo "FAIL: $name: hook exited with status $status" >&2
         printf '%s\n' "$output" >&2
         exit 1
     fi
-    if [ "$calls" -ne "$expected_calls" ]; then
-        echo "FAIL: $name: expected $expected_calls cargo calls, got $calls" >&2
+    if [ -n "$expected" ]; then
+        printf '%s\n' "$expected" > "$expected_log"
+    else
+        : > "$expected_log"
+    fi
+    if ! cmp -s "$expected_log" "$log"; then
+        echo "FAIL: $name: unexpected cargo calls" >&2
+        diff -u "$expected_log" "$log" >&2 || true
         printf '%s\n' "$output" >&2
         exit 1
     fi
     echo "ok: $name"
 }
 
-run_push "branch push runs the checks" 3 \
+run_push "branch push runs the checks" "$all_checks" \
     "refs/heads/feature $sha refs/heads/feature $other"
 
+# A new branch has no remote sha yet, but the commit still needs checking.
+run_push "branch creation runs the checks" "$all_checks" \
+    "refs/heads/new $sha refs/heads/new $zero"
+
 # The local sha is all zeros, so the remote branch is being deleted.
-run_push "branch deletion skips the checks" 0 \
+run_push "branch deletion skips the checks" "" \
     "(delete) $zero refs/heads/gone $other"
 
 # The remote ref is a tag, so there is no branch commit to check.
-run_push "tag push skips the checks" 0 \
+run_push "tag push skips the checks" "" \
     "refs/tags/v1.0.0 $sha refs/tags/v1.0.0 $zero"
 
-# Skips and real pushes in the same command run the checks once.
-run_push "tag and branch push runs the checks once" 3 \
+# Skips and real pushes in the same command still run the checks only once.
+run_push "tag and branch push runs the checks once" "$all_checks" \
     "refs/tags/v1.0.0 $sha refs/tags/v1.0.0 $zero" \
     "refs/heads/feature $sha refs/heads/feature $other"
 
-run_push "empty stdin runs the checks" 3
+run_push "deletion and branch push runs the checks once" "$all_checks" \
+    "(delete) $zero refs/heads/gone $other" \
+    "refs/heads/feature $sha refs/heads/feature $other"
+
+run_push "empty stdin runs the checks" "$all_checks"
 
 # A blank line is not a ref line, so it must not be mistaken for a deletion.
-run_push "blank stdin line runs the checks" 3 ""
+run_push "blank stdin line runs the checks" "$all_checks" ""
 
 # A failing check stops the hook and keeps the bypass hint.
 fail_stage=clippy
