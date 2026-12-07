@@ -201,6 +201,47 @@ mod tests {
     }
 
     #[test]
+    fn load_json_accepts_a_preset_at_the_byte_limit() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "ogs-preset-at-limit-{}-{nanos}.ogsboard",
+            std::process::id()
+        ));
+        let preset = BoardPreset::new(
+            "at-limit",
+            Board::default(),
+            MidiMap::default(),
+            NameMode::Generic,
+        );
+        let body = serde_json::to_string(&preset).expect("serialize preset");
+        let limit = MAX_PRESET_BYTES as usize;
+        assert!(body.len() < limit, "fixture must fit under the limit");
+
+        // Trailing whitespace is valid JSON, so padding the preset to exactly the
+        // limit proves the cap is inclusive and the parser accepts the padding.
+        let padded = format!("{body}{}", " ".repeat(limit - body.len()));
+        assert_eq!(padded.len(), limit);
+        std::fs::write(&path, padded.as_bytes()).expect("write preset at the limit");
+        let loaded = BoardPreset::load_json(&path);
+        assert_eq!(loaded.expect("preset at the limit loads").name, "at-limit");
+
+        // One byte past the limit is rejected even though the JSON stays valid.
+        let over = format!("{body}{}", " ".repeat(limit + 1 - body.len()));
+        assert_eq!(over.len(), limit + 1);
+        std::fs::write(&path, over.as_bytes()).expect("write preset past the limit");
+        let rejected = BoardPreset::load_json(&path);
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(
+            rejected.expect_err("file past the limit rejected"),
+            "preset file is too large"
+        );
+    }
+
+    #[test]
     fn rejects_oversized_presets() {
         let one = r#"["x",0.5]"#;
         let many = vec![one; MAX_PARAMS_PER_SLOT + 1].join(",");
