@@ -855,7 +855,7 @@ impl<R: Lens<Target = f32>, P: Lens<Target = f32>> View for LevelMeter<R, P> {
 // Logo
 // ---------------------------------------------------------------------------------------------
 
-/// The brand mark: a guitar pick containing a waveform.
+/// The brand mark: a flat monochrome rotary dial icon.
 pub struct Logo;
 
 impl Logo {
@@ -871,56 +871,46 @@ impl View for Logo {
 
     fn draw(&self, cx: &mut DrawContext, canvas: &mut Canvas) {
         let b = cx.bounds();
-        let (x, y, w, h) = (b.x, b.y, b.w, b.h);
-        let mut pick = vg::Path::new();
-        pick.move_to(x + w * 0.5, y + h);
-        pick.bezier_to(
-            x + w * 0.02,
-            y + h * 0.62,
-            x - w * 0.02,
-            y + h * 0.1,
-            x + w * 0.5,
-            y + h * 0.02,
-        );
-        pick.bezier_to(
-            x + w * 1.02,
-            y + h * 0.1,
-            x + w * 0.98,
-            y + h * 0.62,
-            x + w * 0.5,
-            y + h,
-        );
-        pick.close();
-        canvas.fill_path(
-            &pick,
-            &vg::Paint::linear_gradient(
-                x,
-                y,
-                x + w,
-                y + h,
-                vg::Color::rgb(255, 178, 64),
-                vg::Color::rgb(232, 84, 44),
-            ),
-        );
-        let mut wave = vg::Path::new();
-        let mid = y + h * 0.46;
-        let steps = 24;
-        for i in 0..=steps {
-            let t = i as f32 / steps as f32;
-            let env = (t * PI).sin();
-            let px = x + w * (0.2 + 0.6 * t);
-            let py = mid + (t * 9.0 * PI).sin() * h * 0.2 * env;
-            if i == 0 {
-                wave.move_to(px, py);
-            } else {
-                wave.line_to(px, py);
-            }
-        }
-        let mut wave_paint = vg::Paint::color(vg::Color::rgba(20, 14, 12, 230));
-        wave_paint.set_line_width(2.0);
-        wave_paint.set_line_cap(vg::LineCap::Round);
-        wave_paint.set_line_join(vg::LineJoin::Round);
-        canvas.stroke_path(&wave, &wave_paint);
+        let s = b.w.min(b.h);
+        let x = b.x + (b.w - s) * 0.5;
+        let y = b.y + (b.h - s) * 0.5;
+        let cx_pt = x + s * 0.5;
+        let cy_pt = y + s * 0.5;
+
+        let tile_bg = vg::Color::rgb(19, 20, 24);
+        let tile_border = vg::Color::rgb(40, 43, 51);
+        let ink = vg::Color::rgb(242, 242, 236);
+
+        // Rounded matte charcoal tile.
+        let mut tile = vg::Path::new();
+        tile.rounded_rect(x + 0.5, y + 0.5, s - 1.0, s - 1.0, s * 0.22);
+        canvas.fill_path(&tile, &vg::Paint::color(tile_bg));
+        let mut border_paint = vg::Paint::color(tile_border);
+        border_paint.set_line_width(1.2);
+        canvas.stroke_path(&tile, &border_paint);
+
+        // Full 360-degree outer ring.
+        let mut ring = vg::Path::new();
+        ring.circle(cx_pt, cy_pt, s * 0.305);
+        let mut ring_paint = vg::Paint::color(ink);
+        ring_paint.set_line_width(s * 0.085);
+        canvas.stroke_path(&ring, &ring_paint);
+
+        // Solid inner knob disc.
+        let disc_r = s * 0.178;
+        let mut disc = vg::Path::new();
+        disc.circle(cx_pt, cy_pt, disc_r);
+        canvas.fill_path(&disc, &vg::Paint::color(ink));
+
+        // Negative-space indicator notch from centre to 1:30 edge.
+        let diag = disc_r * 1.08 * std::f32::consts::FRAC_1_SQRT_2;
+        let mut notch = vg::Path::new();
+        notch.move_to(cx_pt, cy_pt);
+        notch.line_to(cx_pt + diag, cy_pt - diag);
+        let mut notch_paint = vg::Paint::color(tile_bg);
+        notch_paint.set_line_width(s * 0.056);
+        notch_paint.set_line_cap(vg::LineCap::Round);
+        canvas.stroke_path(&notch, &notch_paint);
     }
 }
 

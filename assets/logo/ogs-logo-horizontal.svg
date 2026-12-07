@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 220" width="820" height="220" role="img" aria-label="Open Guitar Sounds logo">
+  <defs>
+    <mask id="knobCutoutH">
+      <rect width="512" height="512" fill="white"/>
+      <line x1="256" y1="256" x2="344" y2="168" stroke="black" stroke-width="34" stroke-linecap="round"/>
+    </mask>
+  </defs>
+
+  <!-- Matte charcoal container (100% flat monochrome) -->
+  <rect x="2" y="2" width="816" height="216" rx="24" fill="#131418" stroke="#282B33" stroke-width="2"/>
+
+  <!-- Left geometric dial mark -->
+  <g transform="translate(52, 30) scale(0.3125)">
+    <circle cx="256" cy="256" r="176" fill="none" stroke="#F2F2EC" stroke-width="48"/>
+    <circle cx="256" cy="256" r="102" fill="#F2F2EC" mask="url(#knobCutoutH)"/>
+  </g>
+
+  <!-- Subtle vertical hairline -->
+  <line x1="242" y1="56" x2="242" y2="164" stroke="#282B33" stroke-width="2"/>
+
+  <!-- Swiss grotesque wordmark -->
+  <text x="280" y="114"
+        font-family="Inter, 'Helvetica Neue', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif"
+        font-size="52"
+        font-weight="600"
+        letter-spacing="-1"
+        fill="#F2F2EC">Open Guitar Sounds</text>
+
+  <!-- Tracked subtitle -->
+  <text x="282" y="150"
+        font-family="Inter, 'Helvetica Neue', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif"
+        font-size="13.5"
+        font-weight="500"
+        letter-spacing="4.4"
+        fill="#7E8290">OPEN-SOURCE VIRTUAL PEDALBOARD</text>
+</svg>
