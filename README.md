@@ -44,13 +44,17 @@ The UI can display generic names, inspired-by names, or both. No manufacturer lo
   - The host and UI parameters can lag behind the board until the matching parameter moves.
     Saving a preset from the UI stores the host parameter values.
   - The MIDI map lives in `open-guitar-sounds/midi-map.json` under the platform config directory:
-    `$XDG_CONFIG_HOME` (when absolute), then `~/.config`, on Linux; `~/Library/Application Support`
-    on macOS; `%APPDATA%` (when absolute), then `%USERPROFILE%\AppData\Roaming`, on Windows.
-    Program Change presets live in `open-guitar-sounds/presets/NN.ogsboard` in the same directory.
-  - The old `~/.config/open-guitar-sounds/` location is a read-only fallback: its MIDI map is used
-    only when the platform location has no file, and its presets are tried only when the platform
-    location has no loadable copy. A stale file there is ignored once the new location has one.
-    Nothing is ever written to the old location.
+    `$XDG_CONFIG_HOME` (when absolute), then `$HOME/.config`, on Linux;
+    `$HOME/Library/Application Support` on macOS; `%APPDATA%` (when absolute), then the home
+    directory's `AppData\Roaming`, on Windows. The home directory is `$HOME`, or `%USERPROFILE%`
+    when `HOME` is unset. Program Change presets live in `open-guitar-sounds/presets/NN.ogsboard`
+    in the same directory.
+  - The old `~/.config/open-guitar-sounds/` location is only a read-only fallback: its MIDI map is
+    used only when the platform location has no file, and its presets are tried only when the
+    platform location has no loadable copy. A stale file there is ignored once the new location has
+    one. Nothing is written through this fallback; every write targets the platform config
+    directory. On Linux that directory is the same `~/.config/open-guitar-sounds` path by default,
+    so the fallback only points elsewhere when `$XDG_CONFIG_HOME` is set.
   - The map is replaced atomically only when it changes (a successful learn, a preset load or a
     Program Change); changes made while the editor is closed are only written on unload. Atomic
     replacement keeps readers from seeing a partially written file, but power-loss durability is not

@@ -199,7 +199,12 @@ fn config_dir() -> Option<std::path::PathBuf> {
 }
 
 /// Config directory used before platform directories (`~/.config` on every
-/// OS). Read-only migration fallback; nothing is ever written here.
+/// OS).
+///
+/// Read-only migration fallback: reads use it when the platform path has no
+/// file, but writes always target [`config_dir`]. On Linux the two paths can
+/// be the same (`XDG_CONFIG_HOME` unset or relative and home `~/.config`), in
+/// which case that directory is also the platform write location.
 fn legacy_config_dir() -> Option<std::path::PathBuf> {
     Some(home_dir()?.join(".config"))
 }
