@@ -30,9 +30,11 @@ cargo test --workspace
 Run `fmt`, `clippy` and `test` before opening a pull request. CI runs the same checks on Linux,
 macOS and Windows.
 
-An optional `pre-push` hook runs these checks locally before every push. A `commit-msg` hook drops
-AI co-author and session trailers from commit messages, because the history lists only human
-authors. Enable both once per clone with `./tools/install-hooks.sh`; bypass them for a single
+An optional `pre-push` hook runs these checks locally before every push. It checks the working tree
+rather than the exact commits being pushed, so uncommitted changes can affect the result. Branch
+deletions and tag pushes skip the checks because there is nothing to build or test. A `commit-msg`
+hook drops AI co-author and session trailers from commit messages, because the history lists only
+human authors. Enable both once per clone with `./tools/install-hooks.sh`; bypass them for a single
 command with `git push --no-verify` or `git commit --no-verify`.
 
 ## Making changes
