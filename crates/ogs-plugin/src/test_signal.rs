@@ -607,10 +607,50 @@ impl WavClip {
     }
 }
 
+/// Why a WAV file could not be used. The editor turns each variant into a
+/// localized message; `Io` keeps the underlying error text as detail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WavError {
+    /// Not readable as WAV (missing file, permissions, corrupt data).
+    Io(String),
+    /// Zero channels or a zero sample rate.
+    InvalidHeader,
+    UnsupportedBitDepth,
+    /// The file holds no samples.
+    Empty,
+    /// Not enough memory for the decoded clip.
+    TooLarge,
+}
+
+impl WavError {
+    /// i18n key of the message shown in the status line.
+    pub fn message_key(&self) -> &'static str {
+        match self {
+            WavError::Io(_) => "wav_error",
+            WavError::InvalidHeader => "wav_error_header",
+            WavError::UnsupportedBitDepth => "wav_error_bits",
+            WavError::Empty => "wav_error_empty",
+            WavError::TooLarge => "wav_error_too_large",
+        }
+    }
+
+    /// Text for the `{error}` placeholder of the `wav_error` message.
+    pub fn detail(&self) -> &str {
+        match self {
+            WavError::Io(detail) => detail,
+            _ => "",
+        }
+    }
+}
+
+fn io_error(e: hound::Error) -> WavError {
+    WavError::Io(e.to_string())
+}
+
 /// Decodes a WAV file to mono `f32`, averaging the channels. Supports 8 to 32
 /// bit integer and 32-bit float files. Runs on the UI thread.
-pub fn decode_wav(path: &std::path::Path) -> Result<WavClip, String> {
-    let reader = hound::WavReader::open(path).map_err(|e| e.to_string())?;
+pub fn decode_wav(path: &std::path::Path) -> Result<WavClip, WavError> {
+    let reader = hound::WavReader::open(path).map_err(io_error)?;
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -621,11 +661,11 @@ pub fn decode_wav(path: &std::path::Path) -> Result<WavClip, String> {
 fn decode_wav_reader<R: std::io::Read>(
     mut reader: hound::WavReader<R>,
     name: String,
-) -> Result<WavClip, String> {
+) -> Result<WavClip, WavError> {
     let spec = reader.spec();
     let channels = spec.channels as usize;
     if channels == 0 || spec.sample_rate == 0 {
-        return Err("invalid WAV header".to_string());
+        return Err(WavError::InvalidHeader);
     }
     let sample_rate = spec.sample_rate as f32;
     let max_frames = (MAX_CLIP_SECONDS * sample_rate) as usize;
@@ -634,7 +674,7 @@ fn decode_wav_reader<R: std::io::Read>(
     let mut samples = Vec::new();
     samples
         .try_reserve_exact(frames)
-        .map_err(|e| e.to_string())?;
+        .map_err(|_| WavError::TooLarge)?;
 
     let mut acc = 0.0f32;
     let mut ch = 0usize;
@@ -651,7 +691,7 @@ fn decode_wav_reader<R: std::io::Read>(
     match spec.sample_format {
         hound::SampleFormat::Float => {
             for s in reader.samples::<f32>() {
-                let v = s.map_err(|e| e.to_string())?;
+                let v = s.map_err(io_error)?;
                 if !push(if v.is_finite() { v } else { 0.0 }, &mut samples) {
                     break;
                 }
@@ -659,11 +699,11 @@ fn decode_wav_reader<R: std::io::Read>(
         }
         hound::SampleFormat::Int => {
             if !(1..=32).contains(&spec.bits_per_sample) {
-                return Err("unsupported bit depth".to_string());
+                return Err(WavError::UnsupportedBitDepth);
             }
             let scale = 1.0 / (1u64 << (spec.bits_per_sample - 1)) as f32;
             for s in reader.samples::<i32>() {
-                let v = s.map_err(|e| e.to_string())?;
+                let v = s.map_err(io_error)?;
                 if !push(v as f32 * scale, &mut samples) {
                     break;
                 }
@@ -671,7 +711,7 @@ fn decode_wav_reader<R: std::io::Read>(
         }
     }
     if samples.is_empty() {
-        return Err("the file has no audio".to_string());
+        return Err(WavError::Empty);
     }
     Ok(WavClip {
         name,
@@ -1008,8 +1048,27 @@ mod tests {
     }
 
     #[test]
+    fn every_wav_error_has_a_translated_message() {
+        let errors = [
+            WavError::Io("x".into()),
+            WavError::InvalidHeader,
+            WavError::UnsupportedBitDepth,
+            WavError::Empty,
+            WavError::TooLarge,
+        ];
+        for e in errors {
+            for lang in 0..=2 {
+                assert_ne!(crate::i18n::tr(lang, e.message_key()), e.message_key());
+            }
+        }
+    }
+
+    #[test]
     fn decode_rejects_missing_and_empty_files() {
-        assert!(decode_wav(std::path::Path::new("/definitely/not/here.wav")).is_err());
+        let missing = decode_wav(std::path::Path::new("/definitely/not/here.wav")).unwrap_err();
+        assert!(matches!(missing, WavError::Io(_)));
+        assert_eq!(missing.message_key(), "wav_error");
+        assert!(!missing.detail().is_empty());
         let spec = hound::WavSpec {
             channels: 1,
             sample_rate: 48_000,
@@ -1019,6 +1078,6 @@ mod tests {
         let path = write_wav(spec, &[]);
         let result = decode_wav(&path);
         let _ = std::fs::remove_file(&path);
-        assert!(result.is_err());
+        assert_eq!(result.unwrap_err(), WavError::Empty);
     }
 }

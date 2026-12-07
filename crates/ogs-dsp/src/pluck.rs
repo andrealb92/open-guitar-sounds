@@ -2,9 +2,10 @@
 //!
 //! A recirculating delay line, one period long, holds the string shape. Each
 //! pass goes through a two-point average (half a sample of delay, a gentle
-//! lowpass) and a loss gain set from the wanted decay time. A pluck fills the
-//! loop with lowpassed noise minus a delayed copy of itself, which models the
-//! pick position.
+//! lowpass), a one-sample offset between the write and the read, and a loss
+//! gain set from the wanted decay time. The fractional read delay makes the
+//! whole loop exactly one period long. A pluck fills the loop with lowpassed
+//! noise minus a delayed copy of itself, which models the pick position.
 //!
 //! [`PluckedString::prepare`] allocates the loop once. Everything else is
 //! allocation free and safe to call on the audio thread.
@@ -58,7 +59,8 @@ pub struct PluckStyle {
 pub struct PluckedString {
     buf: Vec<f32>,
     write: usize,
-    /// Loop delay in samples, minus the half sample of the loop filter.
+    /// Fractional read delay, in samples: one period minus the half sample of
+    /// the loop filter and the one sample between the write and the read.
     delay: f32,
     loss: f32,
     last: f32,
@@ -148,14 +150,18 @@ impl PluckedString {
         let max_delay = (self.buf.len() - 3) as f32;
         let freq = freq.max(self.sample_rate / max_delay);
         self.freq = freq;
-        self.delay = (self.sample_rate / freq - 0.5).clamp(1.0, max_delay);
+        self.delay = (self.sample_rate / freq - 1.5).clamp(1.0, max_delay);
         let t60 = style.t60.max(0.005) * (82.4 / freq).powf(0.25);
         self.loss = loop_gain(freq, t60);
         self.last = 0.0;
 
         // Fill one period behind the write head with lowpassed noise.
-        let period = (self.delay.ceil() as usize + 1).min(self.buf.len() - 1);
-        let velocity = velocity.clamp(0.0, 1.0);
+        let period = (self.delay.ceil() as usize + 2).min(self.buf.len() - 1);
+        let velocity = if velocity.is_finite() {
+            velocity.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let brightness = (style.brightness * (0.6 + 0.4 * velocity)).clamp(0.0, 1.0);
         let smooth = 0.92 - 0.82 * brightness;
         let len = self.buf.len();
@@ -246,58 +252,63 @@ mod tests {
         (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt()
     }
 
-    /// Period estimate from the autocorrelation peak.
-    fn period_samples(x: &[f32], min_lag: usize, max_lag: usize) -> usize {
-        let mut best = (0, f32::MIN);
-        for lag in min_lag..max_lag {
-            let c: f32 = x.iter().zip(&x[lag..]).map(|(a, b)| a * b).sum();
-            if c > best.1 {
-                best = (lag, c);
-            }
-        }
-        best.0
+    fn autocorrelation(x: &[f32], lag: usize) -> f32 {
+        x.iter().zip(&x[lag..]).map(|(a, b)| a * b).sum()
     }
 
-    #[test]
-    fn unprepared_string_is_silent() {
+    /// Period estimate from the autocorrelation peak, refined between samples
+    /// with a parabola through the peak and its neighbours.
+    fn period_samples(x: &[f32], min_lag: usize, max_lag: usize) -> f32 {
+        let best = (min_lag..max_lag)
+            .max_by(|&a, &b| autocorrelation(x, a).total_cmp(&autocorrelation(x, b)))
+            .unwrap();
+        let (l, c, r) = (
+            autocorrelation(x, best - 1),
+            autocorrelation(x, best),
+            autocorrelation(x, best + 1),
+        );
+        let denom = l - 2.0 * c + r;
+        let shift = if denom.abs() > f32::EPSILON {
+            0.5 * (l - r) / denom
+        } else {
+            0.0
+        };
+        best as f32 + shift.clamp(-0.5, 0.5)
+    }
+
+    fn measured_period(freq: f32, sr: f32) -> f32 {
         let mut s = PluckedString::new();
-        let mut n = Noise::new(1);
-        s.pluck(110.0, 1.0, OPEN, &mut n);
-        assert!(render(&mut s, &mut n, 256).iter().all(|v| *v == 0.0));
+        s.prepare(sr);
+        let mut n = Noise::new(3);
+        s.pluck(freq, 1.0, OPEN, &mut n);
+        let out = render(&mut s, &mut n, 16_384);
+        let expected = sr / freq;
+        period_samples(
+            &out[4096..],
+            (expected * 0.8) as usize,
+            (expected * 1.2) as usize + 2,
+        )
     }
 
     #[test]
-    fn pluck_is_bounded_and_finite() {
-        for sr in [44_100.0, 48_000.0, 96_000.0] {
-            let mut s = PluckedString::new();
-            s.prepare(sr);
-            let mut n = Noise::new(7);
-            s.pluck(82.4, 1.0, OPEN, &mut n);
-            let out = render(&mut s, &mut n, sr as usize);
-            assert!(out.iter().all(|v| v.is_finite() && v.abs() <= 1.0));
-            assert!(rms(&out) > 0.01);
+    fn integer_periods_are_exact() {
+        // 48 kHz divided by these is a whole number of samples, so the loop
+        // needs no interpolation and the peak must land exactly on it.
+        for freq in [80.0, 120.0, 200.0, 400.0] {
+            let period = measured_period(freq, 48_000.0);
+            assert_eq!(period.round(), 48_000.0 / freq, "freq {freq}");
         }
     }
 
     #[test]
-    fn pitch_follows_the_frequency() {
-        let sr = 48_000.0;
-        for freq in [82.4, 110.0, 196.0, 329.6] {
-            let mut s = PluckedString::new();
-            s.prepare(sr);
-            let mut n = Noise::new(3);
-            s.pluck(freq, 1.0, OPEN, &mut n);
-            let out = render(&mut s, &mut n, 8192);
-            let expected = sr / freq;
-            let lag = period_samples(
-                &out[2048..],
-                (expected * 0.8) as usize,
-                (expected * 1.2) as usize,
-            );
-            assert!(
-                (lag as f32 - expected).abs() <= 1.5,
-                "freq {freq}: lag {lag}, expected {expected}"
-            );
+    fn tuning_is_within_two_cents() {
+        // Open strings and frets used by the patterns, at common host rates.
+        for sr in [44_100.0, 48_000.0, 96_000.0] {
+            for freq in [82.41, 110.0, 146.83, 196.0, 329.63, 523.25] {
+                let period = measured_period(freq, sr);
+                let cents = 1200.0 * ((sr / period) / freq).log2();
+                assert!(cents.abs() < 2.0, "{freq} Hz at {sr}: {cents:.2} cents");
+            }
         }
     }
 

@@ -371,7 +371,9 @@ impl Model for Data {
                             self.status = status;
                         }
                     }
-                    Err(e) => self.status = tr(lang, "wav_error").replace("{error}", &e),
+                    Err(e) => {
+                        self.status = tr(lang, e.message_key()).replace("{error}", e.detail())
+                    }
                 }
             }
         });
@@ -409,6 +411,19 @@ impl Data {
         if self.test_playing {
             self.status = tr(lang, "test_playing").replace("{name}", &self.test_label);
         }
+    }
+}
+
+/// Stops the test signal when the editor closes, so the live input is never
+/// replaced while nothing on screen shows it. Vizia drops its models with the
+/// editor window.
+struct StopTestSignalOnClose(Arc<SharedState>);
+
+impl Model for StopTestSignalOnClose {}
+
+impl Drop for StopTestSignalOnClose {
+    fn drop(&mut self) {
+        self.0.test_playing.store(false, Ordering::Relaxed);
     }
 }
 
@@ -884,6 +899,7 @@ pub fn create(
             ),
         }
         .build(cx);
+        StopTestSignalOnClose(shared.clone()).build(cx);
 
         // Frame timer: meters refresh every ~33 ms and the slower housekeeping tick every
         // third frame (~100 ms).
@@ -1725,6 +1741,16 @@ mod tests {
         // A stale clip selection without a clip falls back into the patterns.
         assert_eq!(next_test_source(clip, 1, false), 0);
         assert_eq!(next_test_source(u32::MAX, -1, false), last - 1);
+    }
+
+    #[test]
+    fn closing_the_editor_stops_the_test_signal() {
+        let shared = Arc::new(SharedState::default());
+        shared.test_playing.store(true, Ordering::Relaxed);
+        let guard = StopTestSignalOnClose(shared.clone());
+        assert!(shared.test_playing.load(Ordering::Relaxed));
+        drop(guard);
+        assert!(!shared.test_playing.load(Ordering::Relaxed));
     }
 
     #[test]
