@@ -149,8 +149,8 @@ const MIDI_MAP_SAVE_RETRY_TICKS: u32 = 50;
 /// (or the editor tick and the unload flush) never write the same temp file.
 static MIDI_MAP_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Per-user home directory: `HOME` on Linux and macOS, `USERPROFILE` on
-/// Windows.
+/// Per-user home directory: `HOME`, else `USERPROFILE` when `HOME` is unset,
+/// on every platform.
 fn home_dir() -> Option<std::path::PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
@@ -164,10 +164,11 @@ const CONFIG_SUBDIR: &str = "open-guitar-sounds";
 ///
 /// Pure so it can be tested without touching the real environment. `os` is a
 /// value of [`std::env::consts::OS`]. Linux (and any other Unix) honors an
-/// absolute `XDG_CONFIG_HOME`, then `~/.config`; macOS uses
-/// `~/Library/Application Support`; Windows uses an absolute `%APPDATA%`, then
-/// `%USERPROFILE%\AppData\Roaming`. Empty and relative environment values fall
-/// back to the home directory on every platform.
+/// absolute `XDG_CONFIG_HOME`, then `<home>/.config`; macOS uses
+/// `<home>/Library/Application Support`; Windows uses an absolute `%APPDATA%`,
+/// then `<home>\AppData\Roaming`. `<home>` is the home directory (`HOME`, else
+/// `USERPROFILE` when `HOME` is unset, on every platform). Empty and relative
+/// environment values fall back to the home directory.
 fn config_dir_from(
     os: &str,
     xdg_config_home: Option<std::ffi::OsString>,
