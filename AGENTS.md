@@ -11,7 +11,7 @@ plugin targets from a shared engine.
 - Language: Rust 2021
 - Targets: standalone app, CLAP, VST3
 - Platforms: Linux, Windows, macOS
-- License: MIT (code)
+- License: MIT (source code); compiled binaries are GPL-3.0 (see `README.md#license`)
 
 ## Repository layout
 
@@ -42,7 +42,8 @@ cargo run -p ogs-app --release
 ```
 
 Run `fmt`, `clippy`, and `test` before opening a PR. GitHub Actions runs the checks in
-`.github/workflows/ci.yml` on Linux, macOS, and Windows for pushes to `main` and for pull requests.
+`.github/workflows/ci.yml` on Linux, macOS, and Windows for pushes to `main` and for pull requests,
+plus `cargo deny check` (`deny.toml`) and `sh tools/test-hooks.sh`.
 The hooks in `.githooks/` (`./tools/install-hooks.sh`) are optional local helpers: `pre-push`
 mirrors these checks, and `commit-msg` strips AI co-author and session trailers so the history
 lists only human authors.
@@ -70,7 +71,7 @@ All repository artifacts are written in **English**: identifiers, comments, docu
 messages, and PR/issue titles and bodies.
 
 The plugin UI must support English (default), Portuguese (Brazil), and Spanish through the i18n
-layer. New UI strings must be added in all three languages.
+layer (`crates/ogs-plugin/src/i18n.rs`). New UI strings must be added in all three languages.
 
 ## Security and privacy
 
@@ -78,7 +79,7 @@ layer. New UI strings must be added in all three languages.
 - Never include absolute machine paths, usernames, personal data, internal decisions, legal notes,
   or material from private sources.
 - Do not commit `.env` files, keys, or binaries.
-- Keep dependency changes minimal and justified.
+- Keep dependency changes minimal and justified, and compliant with `deny.toml` (`cargo deny check`).
 
 ## Contribution workflow
 
@@ -94,8 +95,9 @@ layer. New UI strings must be added in all three languages.
 
 Every pull request must be audited by an independent reviewer before merge. The
 reviewer must not be the author, must not modify the branch, and must not trust
-the PR description or the author's test claims. Use the `pr-reviewer` subagent
-(`.opencode/agents/pr-reviewer.md`).
+the PR description or the author's test claims. Use an independent reviewer
+(human or an isolated reviewer agent following the checklist in
+`.opencode/agents/pr-reviewer.md`).
 
 The reviewer:
 
@@ -110,7 +112,9 @@ The reviewer:
 - checks that tests fail without the fix and pass with it;
 - runs `cargo fmt --all -- --check`,
   `cargo clippy --workspace --all-targets -- -D warnings` and
-  `cargo test --workspace` locally;
+  `cargo test --workspace` locally when the diff touches Rust sources, build,
+  dependency, bundler, or CI files (and notes when skipped for docs/config-only
+  diffs);
 - treats the audit as trusted-input only: builds execute the pull request's
   `build.rs` files and proc macros, so hostile code must be reviewed in a
   network-less container or VM;
@@ -128,4 +132,6 @@ Project instructions live in `AGENTS.md`. Do not create a `CLAUDE.md`.
 
 ## License
 
-Code is released under the MIT license. See `LICENSE`.
+Source code is released under the MIT license (see `LICENSE`). Compiled binaries (standalone app,
+CLAP, and VST3) are distributed under GPL-3.0 because `vst3-sys` is linked into every binary; see
+`README.md#license`.
