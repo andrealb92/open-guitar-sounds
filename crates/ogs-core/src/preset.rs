@@ -2,6 +2,7 @@ use crate::board::{sanitize_gain_db, sanitize_param, Board};
 use crate::midi::MidiMap;
 use crate::NameMode;
 use serde::{Deserialize, Serialize};
+use std::io::Read;
 use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,26 +45,45 @@ impl BoardPreset {
         std::fs::write(path, s).map_err(|e| e.to_string())
     }
     pub fn load_json(path: &Path) -> Result<Self, String> {
-        let len = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
-        if len > MAX_PRESET_BYTES {
+        // Open the file once and read at most one byte past the limit. Checking
+        // the size with `metadata` and then reading leaves a time-of-check to
+        // time-of-use gap where a growing file can bypass the cap.
+        let mut reader = std::fs::File::open(path)
+            .map_err(|e| e.to_string())?
+            .take(MAX_PRESET_BYTES + 1);
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        if bytes.len() as u64 > MAX_PRESET_BYTES {
             return Err("preset file is too large".into());
         }
-        let s = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let s = String::from_utf8(bytes).map_err(|e| e.to_string())?;
         Self::from_json_str(&s)
     }
 
-    /// Parses and validates a preset. Gains are clamped to the host range and
-    /// parameter values to 0..1; non-finite values and oversized presets are
-    /// rejected.
+    /// Parses a preset, then validates and sanitizes it.
+    ///
+    /// Gains are clamped to the host range and parameter values to 0..1;
+    /// non-finite values and oversized presets are rejected.
     pub fn from_json_str(s: &str) -> Result<Self, String> {
         if s.len() as u64 > MAX_PRESET_BYTES {
             return Err("preset file is too large".into());
         }
         let mut p: Self = serde_json::from_str(s).map_err(|e| e.to_string())?;
-        if p.format != "ogsboard" {
+        p.validate()?;
+        Ok(p)
+    }
+
+    /// Validates and sanitizes a preset in place.
+    ///
+    /// This is the check [`BoardPreset::from_json_str`] runs after parsing. It
+    /// is public so presets built in memory can be checked without a JSON round
+    /// trip; `serde_json` rejects non-finite literals at parse time, which would
+    /// otherwise leave the `is_finite` checks untested.
+    pub fn validate(&mut self) -> Result<(), String> {
+        if self.format != "ogsboard" {
             return Err("not an ogsboard preset".into());
         }
-        let b = &mut p.board;
+        let b = &mut self.board;
         if b.slots.len() > MAX_SLOTS {
             return Err("preset has too many slots".into());
         }
@@ -80,7 +100,7 @@ impl BoardPreset {
                 *v = sanitize_param(*v).ok_or("preset has a non-finite parameter")?;
             }
         }
-        Ok(p)
+        Ok(())
     }
 }
 
@@ -106,8 +126,78 @@ mod tests {
 
     #[test]
     fn rejects_non_finite_values() {
-        assert!(BoardPreset::from_json_str(&json("1e999", "0.5")).is_err());
-        assert!(BoardPreset::from_json_str(&json("0.0", "1e999")).is_err());
+        // `serde_json` rejects `1e999` while parsing, so build the values in
+        // memory and call the validation directly. This exercises the
+        // `is_finite` checks instead of the JSON parser.
+        let mut p = BoardPreset::new("t", Board::default(), MidiMap::default(), NameMode::Generic);
+
+        p.board.input_gain_db = f32::NAN;
+        assert_eq!(
+            p.validate(),
+            Err("preset has a non-finite gain".to_string())
+        );
+
+        p.board.input_gain_db = 0.0;
+        p.board.output_gain_db = f32::INFINITY;
+        assert_eq!(
+            p.validate(),
+            Err("preset has a non-finite gain".to_string())
+        );
+
+        p.board.output_gain_db = 0.0;
+        p.board.slots[0].params = vec![("x".to_string(), f32::NEG_INFINITY)];
+        assert_eq!(
+            p.validate(),
+            Err("preset has a non-finite parameter".to_string())
+        );
+
+        p.board.slots[0].params[0].1 = 0.5;
+        assert_eq!(p.validate(), Ok(()));
+    }
+
+    #[test]
+    fn load_json_rejects_oversized_file() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "ogs-preset-oversized-{}-{nanos}.ogsboard",
+            std::process::id()
+        ));
+        std::fs::write(&path, vec![b' '; MAX_PRESET_BYTES as usize + 1]).expect("write large file");
+
+        let result = BoardPreset::load_json(&path);
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(
+            result.expect_err("oversized file rejected"),
+            "preset file is too large"
+        );
+    }
+
+    #[test]
+    fn load_json_reads_a_valid_file() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "ogs-preset-valid-{}-{nanos}.ogsboard",
+            std::process::id()
+        ));
+        let preset = BoardPreset::new(
+            "loaded",
+            Board::default(),
+            MidiMap::default(),
+            NameMode::Generic,
+        );
+        preset.save_json(&path).expect("save preset");
+
+        let loaded = BoardPreset::load_json(&path);
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(loaded.expect("valid preset loads").name, "loaded");
     }
 
     #[test]

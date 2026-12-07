@@ -494,6 +494,44 @@ mod tests {
     }
 
     #[test]
+    fn process_bounds_output_for_extreme_preset_gain() {
+        let mut runtime = BoardRuntime::new(noop_pedals());
+        runtime.prepare(48_000.0, 4096);
+
+        // Both fields are outside the host range; sync_from_board clamps each to
+        // +/- 24 dB. The processed peak must stay finite and within the combined
+        // gain bound (about 251x for a unit input).
+        let mut board = Board {
+            input_gain_db: 1e30,
+            output_gain_db: 1e30,
+            ..Board::default()
+        };
+        runtime.sync_from_board(&board);
+        runtime.reset();
+        let mut block = vec![1.0f32; 4096];
+        runtime.process(&mut block);
+        let peak = block.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        let bound = db_to_gain(GAIN_DB_MAX * 2.0) + 0.01;
+        assert!(block.iter().all(|v| v.is_finite()));
+        assert!(peak <= bound, "peak {peak} exceeded bound {bound}");
+
+        // Non-finite gains fall back to 0 dB instead of poisoning the smoother
+        // or the output buffer.
+        board.input_gain_db = 0.0;
+        board.output_gain_db = f32::NAN;
+        runtime.sync_from_board(&board);
+        runtime.reset();
+        let mut block = vec![1.0f32; 4096];
+        runtime.process(&mut block);
+        let peak = block.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        assert!(block.iter().all(|v| v.is_finite()));
+        assert!(
+            peak <= db_to_gain(GAIN_DB_MAX) + 0.01,
+            "peak {peak} exceeded the input-only gain bound"
+        );
+    }
+
+    #[test]
     fn output_gain_glides_and_reset_snaps_to_the_target() {
         let mut runtime = BoardRuntime::new(noop_pedals());
         runtime.prepare(48_000.0, 64);
