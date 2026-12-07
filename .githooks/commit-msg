@@ -1,7 +1,8 @@
 #!/bin/sh
-# Drop AI co-author and session trailers from commit messages.
-# This repository history lists only human authors (see AGENTS.md).
-# Enable the hooks with ./tools/install-hooks.sh; bypass with: git commit --no-verify
+# Drop AI co-author and session trailers from commit messages. The repository
+# history lists only human authors (see AGENTS.md).
+# Both hooks are enabled by ./tools/install-hooks.sh; bypass this one with:
+# git commit --no-verify
 
 set -eu
 
@@ -10,13 +11,12 @@ tmp=$(mktemp)
 trap 'rm -f "$tmp"' EXIT HUP INT TERM
 
 awk '
-    tolower($0) ~ /^[[:space:]]*co-authored-by:[[:space:]]*claude([[:space:]]|$)/ { next }
+    tolower($0) ~ /^[[:space:]]*co-authored-by:[[:space:]]*claude([[:space:]].*)?$/ { next }
     tolower($0) ~ /^[[:space:]]*claude-session:/ { next }
-    { lines[NR] = $0 }
+    { lines[++kept] = $0 }
     END {
-        last = NR
-        while (last > 0 && lines[last] ~ /^[[:space:]]*$/) last--
-        for (i = 1; i <= last; i++) print lines[i]
+        while (kept > 0 && lines[kept] ~ /^[[:space:]]*$/) kept--
+        for (i = 1; i <= kept; i++) print lines[i]
     }
 ' "$file" > "$tmp"
 

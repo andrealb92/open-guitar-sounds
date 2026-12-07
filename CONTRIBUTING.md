@@ -30,14 +30,17 @@ cargo test --workspace
 Run `fmt`, `clippy` and `test` before opening a pull request. CI runs the same checks on Linux,
 macOS and Windows.
 
-An optional `pre-push` hook runs these checks locally before every push. Enable it once per clone
-with `./tools/install-hooks.sh`.
+An optional `pre-push` hook runs these checks locally before every push. A `commit-msg` hook drops
+AI co-author and session trailers from commit messages, because the history lists only human
+authors. Enable both once per clone with `./tools/install-hooks.sh`; bypass them for a single
+command with `git push --no-verify` or `git commit --no-verify`.
 
 ## Making changes
 
 - Use [Conventional Commits](https://www.conventionalcommits.org), written in English.
 - One logical change per pull request.
 - Do not commit directly to `main`; open a pull request from a branch.
+- Commit history lists only human authors: no AI co-author or session trailers.
 - Repository artifacts (identifiers, comments, documentation, commit messages, issues and pull
   requests) are written in English.
 - Keep dependency changes minimal and justified.
