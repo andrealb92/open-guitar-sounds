@@ -872,17 +872,12 @@ impl TestSignal {
             Source::Clip => match self.clip.as_deref() {
                 Some(clip) if !clip.samples.is_empty() => {
                     let len = clip.samples.len();
+                    // The arm guard skips an empty clip, so `len_f` is positive.
                     let len_f = len as f64;
                     let step = (clip.sample_rate / self.host_rate) as f64;
                     for sample in out.iter_mut() {
                         if !self.clip_pos.is_finite() {
                             self.clip_pos = 0.0;
-                        }
-                        // Carry the overshoot past the loop point instead of
-                        // restarting at zero, so a step that does not divide the
-                        // clip length keeps its phase across loops.
-                        while self.clip_pos >= len_f {
-                            self.clip_pos -= len_f;
                         }
                         let i = self.clip_pos as usize;
                         let frac = (self.clip_pos - i as f64) as f32;
@@ -890,6 +885,13 @@ impl TestSignal {
                         let b = clip.samples[(i + 1) % len];
                         *sample = a + (b - a) * frac;
                         self.clip_pos += step;
+                        // Carry the overshoot past the loop point instead of
+                        // restarting at zero, so a step that does not divide the
+                        // clip length keeps its phase across loops. Wrap in
+                        // O(1): the rate comes from the file header and is not
+                        // bounded, so subtracting `len_f` in a loop would stall
+                        // the audio thread on a malformed file.
+                        self.clip_pos = self.clip_pos.rem_euclid(len_f);
                     }
                 }
                 _ => out.fill(0.0),
@@ -1042,6 +1044,31 @@ mod tests {
         for (got, want) in buf.iter().zip(expected) {
             assert!((got - want).abs() < 1e-6, "{buf:?}");
         }
+    }
+
+    #[test]
+    fn extreme_clip_rate_wraps_without_stalling() {
+        let mut t = TestSignal::new();
+        t.prepare(48_000.0);
+        // A malformed header can claim any u32 rate; the read step is then far
+        // larger than the clip, so the wrap must stay O(1).
+        let clip = WavClip {
+            name: "fast.wav".into(),
+            samples: vec![0.0, 0.5, -0.5, 1.0],
+            sample_rate: u32::MAX as f32,
+            truncated: false,
+        };
+        t.swap_clip(Box::new(clip));
+        t.set_state(true, Source::Clip);
+        let mut buf = [0.0f32; 512];
+        t.render(&mut buf);
+        assert!(buf.iter().all(|v| v.is_finite()), "{buf:?}");
+        assert!(t.clip_pos.is_finite());
+        assert!(
+            (0.0..4.0).contains(&t.clip_pos),
+            "read position escaped the loop: {}",
+            t.clip_pos
+        );
     }
 
     #[test]

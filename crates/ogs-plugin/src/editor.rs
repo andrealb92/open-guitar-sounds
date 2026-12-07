@@ -473,44 +473,52 @@ impl Data {
     /// Applies a finished background WAV decode, if the worker posted one.
     /// Called on the tick; never blocks.
     fn poll_wav_load(&mut self) {
-        let Some(rx) = self.wav_load.as_ref() else {
-            return;
-        };
-        let result = match rx.try_recv() {
-            Ok(result) => result,
-            Err(crossbeam_channel::TryRecvError::Empty) => return,
-            // The worker ended without sending (it panicked); stop polling.
-            Err(crossbeam_channel::TryRecvError::Disconnected) => {
-                self.wav_load = None;
-                return;
-            }
-        };
-        self.wav_load = None;
-        self.apply_wav_load(result);
-    }
-
-    /// Publishes a decoded clip to the audio thread or shows the localized
-    /// error. The language is read now, not when the file was picked, so a
-    /// language change during the decode still applies.
-    fn apply_wav_load(&mut self, result: WavLoadResult) {
         let lang = self.params.language.value();
-        let status = wav_status(lang, &result);
-        match result {
-            WavLoadResult::Loaded(clip) => {
-                let name = clip.name.clone();
-                if publish_clip(self.shared.as_ref(), clip) {
-                    *self.shared.clip_name.lock() = Some(name);
-                    self.shared
-                        .test_source
-                        .store(Source::Clip.index(), Ordering::Relaxed);
-                    self.shared.test_playing.store(true, Ordering::Relaxed);
-                    self.test_playing = true;
-                    self.refresh_test_label(lang);
-                    self.status = status;
-                }
-            }
-            WavLoadResult::Failed(_) => self.status = status,
+        if let Some(status) = take_wav_load_result(&mut self.wav_load, self.shared.as_ref(), lang) {
+            self.refresh_test_label(lang);
+            self.status = status;
         }
+    }
+}
+
+/// Polls the pending background WAV decode and applies a finished result to
+/// `shared`. Returns the localized status line to show, or `None` while the
+/// decode is still running.
+///
+/// On success the clip is published to the audio thread and the shared test
+/// source switches to it; on failure only the status line changes. The
+/// receiver slot is cleared when a result arrives or the worker disconnects,
+/// so a panicked worker cannot leave the editor polling forever.
+fn take_wav_load_result(
+    slot: &mut Option<crossbeam_channel::Receiver<WavLoadResult>>,
+    shared: &SharedState,
+    lang: i32,
+) -> Option<String> {
+    let result = match slot.as_ref()?.try_recv() {
+        Ok(result) => result,
+        Err(crossbeam_channel::TryRecvError::Empty) => return None,
+        // The worker ended without sending (it panicked); stop polling.
+        Err(crossbeam_channel::TryRecvError::Disconnected) => {
+            *slot = None;
+            return None;
+        }
+    };
+    *slot = None;
+    let status = wav_status(lang, &result);
+    match result {
+        WavLoadResult::Loaded(clip) => {
+            let name = clip.name.clone();
+            if publish_clip(shared, clip) {
+                *shared.clip_name.lock() = Some(name);
+                shared
+                    .test_source
+                    .store(Source::Clip.index(), Ordering::Relaxed);
+                shared.test_playing.store(true, Ordering::Relaxed);
+                return Some(status);
+            }
+            None
+        }
+        WavLoadResult::Failed(_) => Some(status),
     }
 }
 
@@ -2363,6 +2371,61 @@ mod tests {
             sample_rate: 48_000.0,
             truncated: false,
         }
+    }
+
+    #[test]
+    fn pending_wav_load_keeps_the_slot_until_a_result_arrives() {
+        let shared = SharedState::default();
+        let (_tx, rx) = crossbeam_channel::bounded(1);
+        let mut slot = Some(rx);
+        assert!(take_wav_load_result(&mut slot, &shared, 0).is_none());
+        assert!(slot.is_some());
+        assert!(shared.clip_name.lock().is_none());
+        assert!(!shared.test_playing.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn wav_load_result_publishes_the_clip_and_starts_playback() {
+        let shared = SharedState::default();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        tx.send(WavLoadResult::Loaded(wav_clip("di.wav"))).unwrap();
+        let mut slot = Some(rx);
+        let status = take_wav_load_result(&mut slot, &shared, 0).expect("status");
+        assert!(slot.is_none());
+        assert_eq!(status, "Test signal: di.wav (0 s), looping.");
+        assert_eq!(shared.clip_name.lock().as_deref(), Some("di.wav"));
+        assert_eq!(
+            shared.test_source.load(Ordering::Relaxed),
+            Source::Clip.index()
+        );
+        assert!(shared.test_playing.load(Ordering::Relaxed));
+        assert_eq!(shared.clip_rx.try_recv().unwrap().name, "di.wav");
+    }
+
+    #[test]
+    fn wav_load_error_keeps_the_test_source_and_sets_the_status() {
+        let shared = SharedState::default();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        tx.send(WavLoadResult::Failed(WavError::Empty)).unwrap();
+        let mut slot = Some(rx);
+        let status = take_wav_load_result(&mut slot, &shared, 1).expect("status");
+        assert_eq!(status, "O arquivo WAV não tem áudio.");
+        assert!(slot.is_none());
+        assert!(shared.clip_name.lock().is_none());
+        assert_eq!(shared.test_source.load(Ordering::Relaxed), 0);
+        assert!(!shared.test_playing.load(Ordering::Relaxed));
+        assert!(shared.clip_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn disconnected_wav_load_clears_the_slot() {
+        let shared = SharedState::default();
+        let (tx, rx) = crossbeam_channel::bounded::<WavLoadResult>(1);
+        drop(tx);
+        let mut slot = Some(rx);
+        assert!(take_wav_load_result(&mut slot, &shared, 0).is_none());
+        assert!(slot.is_none());
+        assert!(shared.clip_name.lock().is_none());
     }
 
     #[test]
