@@ -1,11 +1,11 @@
 //! Plucked string model (extended Karplus-Strong).
 //!
 //! A recirculating delay line, one period long, holds the string shape. Each
-//! pass goes through a two-point average (half a sample of delay, a gentle
-//! lowpass), a one-sample offset between the write and the read, and a loss
-//! gain set from the wanted decay time. The fractional read delay makes the
-//! whole loop exactly one period long. A pluck fills the loop with lowpassed
-//! noise minus a delayed copy of itself, which models the pick position.
+//! pass goes through a symmetric 3-tap FIR lowpass (exact 1.0-sample group
+//! delay), a one-sample offset between the write and the read, and a loss gain
+//! set from the wanted decay time. The fractional read delay makes the whole
+//! loop exactly one period long. A pluck fills the loop with two-pole smoothed
+//! noise shaped by pick-position and magnetic-pickup comb filters.
 //!
 //! [`PluckedString::prepare`] allocates the loop once. Everything else is
 //! allocation free and safe to call on the audio thread.
@@ -225,7 +225,8 @@ impl PluckedString {
         }
 
         // Gentle short attack taper on the very start of the period to avoid hard pick clicks.
-        let ramp = ((self.sample_rate * 0.0008) as usize).clamp(4, period / 4 + 1);
+        let max_ramp = (period / 4 + 1).max(1);
+        let ramp = ((self.sample_rate * 0.0008) as usize).clamp(1, max_ramp);
         if peak > 0.0 {
             let scale = velocity / peak;
             for i in 0..period {
@@ -424,6 +425,26 @@ mod tests {
         for _ in 0..10_000 {
             let v = n.next_bipolar();
             assert!((-1.0..1.0).contains(&v));
+        }
+    }
+
+    #[test]
+    fn high_frequency_and_low_sample_rate_plucks_never_panic() {
+        for (sr, freq) in [
+            (8_000.0, 880.0),
+            (8_000.0, 2_500.0),
+            (48_000.0, 6_000.0),
+            (48_000.0, 20_000.0),
+        ] {
+            let mut s = PluckedString::new();
+            s.prepare(sr);
+            let mut n = Noise::new(7);
+            s.pluck(freq, 1.0, OPEN, &mut n);
+            let out = render(&mut s, &mut n, 512);
+            assert!(
+                out.iter().all(|v| v.is_finite()),
+                "non-finite output at sr={sr}, freq={freq}"
+            );
         }
     }
 }

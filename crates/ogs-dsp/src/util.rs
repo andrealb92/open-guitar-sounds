@@ -18,8 +18,21 @@ pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
 }
 
 /// Fast tanh approximation (good enough for audio drive, RT-safe).
+///
+/// Saturated inputs (`|x| >= 10`) map cleanly to `±1.0` without overflowing the
+/// polynomial, and `NaN` maps to `0.0` so non-finite spikes never poison
+/// downstream filters.
 #[inline]
 pub fn fast_tanh(x: f32) -> f32 {
+    if x.is_nan() {
+        return 0.0;
+    }
+    if x >= 10.0 {
+        return 1.0;
+    }
+    if x <= -10.0 {
+        return -1.0;
+    }
     let x2 = x * x;
     let x3 = x2 * x;
     let x5 = x3 * x2;
@@ -146,5 +159,28 @@ impl OnePoleHp {
 impl Default for OnePoleHp {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_tanh_handles_extreme_and_non_finite_inputs() {
+        assert_eq!(fast_tanh(0.0), 0.0);
+        assert_eq!(fast_tanh(f32::NAN), 0.0);
+        assert_eq!(fast_tanh(f32::INFINITY), 1.0);
+        assert_eq!(fast_tanh(f32::NEG_INFINITY), -1.0);
+        assert_eq!(fast_tanh(1.0e5), 1.0);
+        assert_eq!(fast_tanh(-1.0e5), -1.0);
+        assert_eq!(fast_tanh(1.0e20), 1.0);
+        assert_eq!(fast_tanh(-1.0e20), -1.0);
+        assert_eq!(fast_tanh(f32::MAX), 1.0);
+        assert_eq!(fast_tanh(f32::MIN), -1.0);
+        for x in [-9.9f32, -2.0, -0.5, 0.5, 2.0, 9.9] {
+            let y = fast_tanh(x);
+            assert!(y.is_finite() && (-1.0..=1.0).contains(&y), "x={x}, y={y}");
+        }
     }
 }

@@ -79,6 +79,11 @@ pub struct Data {
     wav_load: Option<crossbeam_channel::Receiver<WavLoadResult>>,
     /// Whether the standalone OS window has been configured for native resize/maximize.
     window_configured: bool,
+    /// Last OS window content scale observed on a tick, to distinguish native
+    /// border/maximize resizes from in-app zoom button / handle changes.
+    last_window_scale: Option<f64>,
+    /// Last Vizia user scale factor observed on a tick.
+    last_ui_scale: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -233,14 +238,30 @@ impl Model for Data {
                 self.shared.save_midi_map_if_dirty();
                 // Standalone desktop mode: enable native OS border resizing and
                 // keep the Vizia scale synced after user resizes or maximize.
+                let ui_scale = cx.user_scale_factor();
+                let ui_changed = self
+                    .last_ui_scale
+                    .is_some_and(|prev| (ui_scale - prev).abs() > 0.001);
+                self.last_ui_scale = Some(ui_scale);
                 if !self.window_configured {
                     self.window_configured =
                         platform_window::configure_standalone_window(WINDOW_W, WINDOW_H, MIN_SCALE);
+                    if self.window_configured {
+                        self.last_window_scale = platform_window::poll_standalone_window_scale(
+                            WINDOW_W, WINDOW_H, MIN_SCALE, MAX_SCALE,
+                        );
+                    }
                 } else if let Some(scale) = platform_window::poll_standalone_window_scale(
                     WINDOW_W, WINDOW_H, MIN_SCALE, MAX_SCALE,
                 ) {
-                    if (scale - cx.user_scale_factor()).abs() > 0.015 {
-                        cx.set_user_scale_factor(clamp_scale(scale));
+                    let win_changed = self
+                        .last_window_scale
+                        .is_some_and(|prev| (scale - prev).abs() > 0.015);
+                    self.last_window_scale = Some(scale);
+                    if !ui_changed && win_changed && (scale - ui_scale).abs() > 0.015 {
+                        let clamped = clamp_scale(scale);
+                        self.last_ui_scale = Some(clamped);
+                        cx.set_user_scale_factor(clamped);
                     }
                 }
             }
@@ -1109,6 +1130,8 @@ pub fn create(
             deck_bounds: deck_bounds.clone(),
             wav_load: None,
             window_configured: false,
+            last_window_scale: None,
+            last_ui_scale: None,
         }
         .build(cx);
         StopTestSignalOnClose(shared.clone()).build(cx);

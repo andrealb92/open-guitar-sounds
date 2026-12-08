@@ -179,6 +179,12 @@ mod platform {
         f(obj, s) != 0
     }
 
+    unsafe fn msg_bool_id(obj: Id, s: Sel, arg: Id) -> bool {
+        let f: extern "C" fn(Id, Sel, Id) -> i8 =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        f(obj, s, arg) != 0
+    }
+
     unsafe fn msg_id_usize(obj: Id, s: Sel, arg: usize) -> Id {
         let f: extern "C" fn(Id, Sel, usize) -> Id =
             std::mem::transmute(objc_msgSend as *const c_void);
@@ -216,6 +222,16 @@ mod platform {
         rect
     }
 
+    unsafe fn is_editor_window(win: Id, panel_cls: Id) -> bool {
+        if win.is_null() {
+            return false;
+        }
+        if !panel_cls.is_null() && msg_bool_id(win, sel(c"isKindOfClass:"), panel_cls) {
+            return false;
+        }
+        msg_bool(win, sel(c"isVisible")) && msg_bool(win, sel(c"canBecomeMainWindow"))
+    }
+
     unsafe fn standalone_ns_window() -> Option<Id> {
         let cls = objc_getClass(c"NSApplication".as_ptr());
         if cls.is_null() {
@@ -225,8 +241,9 @@ mod platform {
         if app.is_null() {
             return None;
         }
+        let panel_cls = objc_getClass(c"NSPanel".as_ptr());
         let main = msg_id(app, sel(c"mainWindow"));
-        if !main.is_null() {
+        if is_editor_window(main, panel_cls) {
             return Some(main);
         }
         let windows = msg_id(app, sel(c"windows"));
@@ -234,15 +251,13 @@ mod platform {
             return None;
         }
         let count = msg_usize(windows, sel(c"count"));
-        if count == 0 {
-            return None;
+        for i in 0..count {
+            let win = msg_id_usize(windows, sel(c"objectAtIndex:"), i);
+            if is_editor_window(win, panel_cls) {
+                return Some(win);
+            }
         }
-        let first = msg_id_usize(windows, sel(c"objectAtIndex:"), 0);
-        if first.is_null() {
-            None
-        } else {
-            Some(first)
-        }
+        None
     }
 
     pub fn primary_screen_size() -> Option<(f64, f64)> {
@@ -275,7 +290,7 @@ mod platform {
             );
             msg_void_size(
                 win,
-                sel(c"setMinSize:"),
+                sel(c"setContentMinSize:"),
                 CGSize {
                     width: (logical_w as f64 * min_scale).round(),
                     height: (logical_h as f64 * min_scale).round(),

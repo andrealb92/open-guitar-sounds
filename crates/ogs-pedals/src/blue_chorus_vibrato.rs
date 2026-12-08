@@ -296,4 +296,23 @@ mod tests {
             "output jumped by {glide_step} (bound {bound})"
         );
     }
+
+    #[test]
+    fn extreme_and_non_finite_spikes_do_not_poison_state() {
+        let mut chorus = BlueChorusVibrato::default();
+        chorus.prepare(SR, 256);
+        let mut spike = vec![0.0; 64];
+        spike[0] = 1.0e8;
+        spike[1] = -1.0e8;
+        spike[2] = f32::INFINITY;
+        spike[3] = f32::NEG_INFINITY;
+        spike[4] = f32::NAN;
+        chorus.process(&mut spike);
+        assert!(spike.iter().all(|v| v.is_finite()));
+
+        let mut follow = tone(256, 0);
+        chorus.process(&mut follow);
+        assert!(follow.iter().all(|v| v.is_finite()));
+        assert!(follow.iter().any(|v| v.abs() > 1e-3));
+    }
 }
