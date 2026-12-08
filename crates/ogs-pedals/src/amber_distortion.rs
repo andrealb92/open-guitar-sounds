@@ -86,9 +86,9 @@ impl Default for AmberDistortion {
 }
 
 impl AmberDistortion {
-    /// Output gain for the current level knob.
+    /// Output gain for the current level knob (audio taper, unity around 50%).
     fn output_gain(&self) -> f32 {
-        self.level * 1.2
+        self.level * self.level * 2.2 + self.level * 0.5
     }
 
     fn update_targets(&mut self) {
@@ -104,19 +104,17 @@ impl AmberDistortion {
 
     fn update_filters(&mut self) {
         let sr = self.sr;
-        // Input buffer shaping (DS-1 style: mild HP, LP to tame fizz)
-        self.pre_hp.set(BiquadKind::HighPass, sr, 40.0, 0.707, 0.0);
-        self.pre_lp.set(BiquadKind::LowPass, sr, 8000.0, 0.707, 0.0);
-        // Gain stage boost (op-amp non-inverting gain character)
-        let gain_db = 10.0 + self.dist * 55.0; // ~10..65 dB
-        self.gain_stage
-            .set(BiquadKind::LowShelf, sr, 800.0, 0.707, gain_db.min(24.0));
-        // Tone control: blend lowpass/highpass
-        let tone_hz = 800.0 + self.tone * 6000.0;
+        // Pre-clipping shaping: tighten sub-bass so palm mutes stay punchy,
+        // focus upper-mid attack, and trim ultra-high fizz before hard clipping.
+        self.pre_hp.set(BiquadKind::HighPass, sr, 120.0, 0.707, 0.0);
+        self.pre_lp.set(BiquadKind::LowPass, sr, 6500.0, 0.707, 0.0);
+        self.gain_stage.set(BiquadKind::Peak, sr, 1100.0, 0.75, 3.5);
+        // Classic DS-1 passive tilt tone network: crossfades between a warm
+        // low-pass branch and a cutting high-pass branch (natural mid scoop at noon).
         self.post_tone_lp
-            .set(BiquadKind::LowPass, sr, tone_hz, 0.707, 0.0);
+            .set(BiquadKind::LowPass, sr, 420.0, 0.707, 0.0);
         self.post_tone_hp
-            .set(BiquadKind::HighPass, sr, 120.0, 0.707, 0.0);
+            .set(BiquadKind::HighPass, sr, 1150.0, 0.707, 0.0);
     }
 }
 
@@ -144,26 +142,27 @@ impl Pedal for AmberDistortion {
         self.snap_to_targets();
     }
     fn process(&mut self, buffer: &mut [f32]) {
-        // Distortion amount and output level glide per sample. The tone and
-        // gain-stage filter coefficients are still recomputed once per block
-        // (filter coefficients are not smoothed in this PR).
+        // Distortion amount and output level glide per sample.
         self.update_targets();
-        let sr = self.sr;
-        let tone_hz = 800.0 + self.tone * 6000.0;
-        self.post_tone_lp
-            .set(BiquadKind::LowPass, sr, tone_hz, 0.707, 0.0);
+        let tone = self.tone;
         for s in buffer.iter_mut() {
             let dist = self.dist_sm.next();
             let level = self.level_sm.next();
-            let drive = 1.0 + dist * 40.0;
+            let drive = 3.0 * 45.0f32.powf(dist);
+            let pre_push = 1.0 + dist * 2.5;
             let mut x = self.pre_hp.process(*s);
             x = self.pre_lp.process(x);
             x = self.gain_stage.process(x);
-            // op-amp style soft push then diode hard clip (DS-1 character)
-            x = fast_tanh(x * (0.8 + dist * 1.5));
-            x = self.os.process(x, |v| diode_pair_clip(v, drive));
-            x = self.post_tone_hp.process(x);
-            x = self.post_tone_lp.process(x);
+            // Run both the op-amp soft push and hard silicon diode clipper at
+            // 4x oversampling to prevent aliasing.
+            x = self.os.process(x, |v| {
+                let pushed = fast_tanh(v * pre_push);
+                diode_pair_clip(pushed, drive)
+            });
+            // DS-1 passive bass/treble tilt crossfade.
+            let lo = self.post_tone_lp.process(x);
+            let hi = self.post_tone_hp.process(x);
+            x = (lo * (1.0 - tone) + hi * tone) * 1.35;
             x = self.dc.process(x);
             *s = clamp(x * level, -1.5, 1.5);
         }
@@ -247,7 +246,7 @@ mod tests {
         assert!(ds.dist_sm.is_settled(), "dist never settled");
         assert!(ds.level_sm.is_settled(), "level never settled");
         assert!((ds.dist_sm.current() - 0.9).abs() < 1e-6);
-        assert!((ds.level_sm.current() - 0.7 * 1.2).abs() < 1e-6);
+        assert!((ds.level_sm.current() - ds.output_gain()).abs() < 1e-6);
         let steady_step = max_step(&settled);
         let bound = 1.5 * before_step.max(steady_step) + 1e-3;
 

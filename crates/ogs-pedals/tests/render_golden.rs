@@ -39,30 +39,61 @@ const DIFF_REL_TOL: f32 = 2e-2;
 
 struct Golden {
     rms: f32,
-    /// Fraction of output samples the cabinet simulation clips to the [`CLIP_RAIL`] rail. The
-    /// default board is driven hard enough that about 95% of the signal is clipped, so this says
-    /// how much of the render is actually hard-clipped. The previous `peak` check only reported
-    /// that clipping happens at all, because the peak saturates at the rail.
+    /// Fraction of output samples the cabinet simulation clips to the [`CLIP_RAIL`] rail.
+    /// With proper gain staging across the chain, normal guitar input stays well below the rail.
     rail_fraction: f32,
     block_rms: [f32; 20],
-    /// RMS of the first difference per block: sensitive to waveform shape even when the board
-    /// output is saturated and plain RMS barely moves.
+    /// RMS of the first difference per block: sensitive to waveform shape and high-frequency
+    /// content across the render.
     block_diff_rms: [f32; 20],
 }
 
 const GOLDEN: Golden = Golden {
-    rms: 1.964829,
-    // 90934 of the 96000 samples sit on the rail.
-    rail_fraction: 0.947_229_15,
+    rms: 0.112_752_15,
+    rail_fraction: 0.0,
     block_rms: [
-        1.9563034, 1.973537, 1.9658192, 1.9493021, 1.96917, 1.9576983, 1.9713012, 1.9582188,
-        1.966884, 1.971321, 1.9589921, 1.9767878, 1.9514557, 1.9650536, 1.9724394, 1.9603728,
-        1.974949, 1.9569731, 1.96854, 1.971144,
+        0.06372532,
+        0.08349602,
+        0.10660598,
+        0.10603022,
+        0.11007657,
+        0.094967276,
+        0.08726293,
+        0.09231096,
+        0.09139465,
+        0.072501376,
+        0.09307543,
+        0.08700316,
+        0.16611913,
+        0.21729876,
+        0.17157231,
+        0.1355294,
+        0.08970527,
+        0.09157528,
+        0.08291821,
+        0.08705937,
     ],
     block_diff_rms: [
-        0.55262804, 0.56904864, 0.59198123, 0.5669612, 0.5414459, 0.55118734, 0.53002805,
-        0.5627619, 0.56107575, 0.51929885, 0.57112366, 0.5386402, 0.5842006, 0.5599931, 0.5287079,
-        0.55616987, 0.5341285, 0.5861396, 0.585416, 0.5229899,
+        0.009288855,
+        0.013050353,
+        0.01631755,
+        0.0150079625,
+        0.015893403,
+        0.015273871,
+        0.016628511,
+        0.016433839,
+        0.013857043,
+        0.0097220065,
+        0.010730896,
+        0.011257477,
+        0.013069852,
+        0.015463975,
+        0.01584095,
+        0.014836354,
+        0.013334544,
+        0.0120634865,
+        0.010151701,
+        0.008275089,
     ],
 };
 

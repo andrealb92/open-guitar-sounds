@@ -141,3 +141,150 @@ fn deterministic_render() {
         assert_eq!(a.to_bits(), b.to_bits());
     }
 }
+
+fn peak(buf: &[f32]) -> f32 {
+    buf.iter().fold(0.0f32, |m, v| m.max(v.abs()))
+}
+
+fn diff_rms(a: &[f32], b: &[f32]) -> f32 {
+    let sum: f64 = a
+        .iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| {
+            let d = (x - y) as f64;
+            d * d
+        })
+        .sum();
+    (sum / a.len().max(1) as f64).sqrt() as f32
+}
+
+/// Guitar-like multi-harmonic chord test input at realistic DI level (~-12 dBFS).
+fn chord_signal(sr: f32, secs: f32) -> Vec<f32> {
+    let n = (sr * secs) as usize;
+    let freqs = [
+        110.0f32, 164.81, 220.0, 277.18, 329.63, 659.25, 1318.5, 2637.0,
+    ];
+    let weights = [0.28f32, 0.22, 0.20, 0.14, 0.12, 0.08, 0.05, 0.03];
+    (0..n)
+        .map(|i| {
+            let t = i as f32 / sr;
+            let env = (-t * 2.5).exp();
+            let s: f32 = freqs
+                .iter()
+                .zip(weights.iter())
+                .map(|(&f, &w)| (2.0 * std::f32::consts::PI * f * t).sin() * w)
+                .sum();
+            s * env * 0.45
+        })
+        .collect()
+}
+
+#[test]
+fn every_pedal_stays_unclipped_at_guitar_level() {
+    let sr = 48_000.0;
+    let mut board = make_default_board();
+    board.prepare(sr, 256);
+    for pedal in &mut board.pedals {
+        let name = pedal.meta().id;
+        let mut sig = chord_signal(sr, 0.5);
+        pedal.process(&mut sig);
+        let p = peak(&sig);
+        let r = rms(&sig);
+        assert!(
+            p < 1.2,
+            "{name} peak {p:.3} hit or approached the hard clamp at guitar DI level"
+        );
+        assert!(
+            r > 0.02 && r < 0.6,
+            "{name} rms {r:.4} out of balanced unity range"
+        );
+    }
+}
+
+#[test]
+fn knobs_produce_measurable_audible_changes() {
+    let sr = 48_000.0;
+    let mut board = make_default_board();
+    board.prepare(sr, 256);
+
+    let cases: &[(usize, &str)] = &[
+        (0, "drive"),
+        (0, "tone"),
+        (0, "level"),
+        (1, "dist"),
+        (1, "tone"),
+        (1, "level"),
+        (2, "rate"),
+        (2, "depth"),
+        (2, "level"),
+        (3, "speed"),
+        (4, "time"),
+        (4, "feedback"),
+        (4, "level"),
+        (5, "repeat_rate"),
+        (5, "echo"),
+        (5, "intensity"),
+        (6, "low"),
+        (6, "mid"),
+        (6, "high"),
+        (6, "presence"),
+        (6, "output"),
+    ];
+
+    for &(slot, param) in cases {
+        let pedal = board.pedal_mut(slot).unwrap();
+        let name = pedal.meta().id;
+        let orig = pedal.get_param(param);
+
+        pedal.set_param(param, 0.1);
+        pedal.reset();
+        let mut low = chord_signal(sr, 1.0);
+        pedal.process(&mut low);
+
+        pedal.set_param(param, 0.9);
+        pedal.reset();
+        let mut high = chord_signal(sr, 1.0);
+        pedal.process(&mut high);
+
+        pedal.set_param(param, orig);
+        pedal.reset();
+
+        let base_rms = rms(&low).max(rms(&high)).max(1e-6);
+        let delta = diff_rms(&low, &high) / base_rms;
+        assert!(
+            delta > 0.10,
+            "{name}.{param} had too little audible effect (relative diff RMS = {delta:.4})"
+        );
+    }
+}
+
+#[test]
+fn delays_stay_stable_at_high_feedback() {
+    let sr = 48_000.0;
+    let mut board = make_default_board();
+    board.prepare(sr, 256);
+
+    for (slot, fb_param) in [(4usize, "feedback"), (5usize, "echo")] {
+        let pedal = board.pedal_mut(slot).unwrap();
+        let name = pedal.meta().id;
+        pedal.set_param(fb_param, 0.85);
+        pedal.reset();
+
+        // Short burst followed by 3 seconds of silence: repeats must decay, not explode.
+        let mut sig = chord_signal(sr, 0.15);
+        sig.resize((sr * 3.5) as usize, 0.0);
+        pedal.process(&mut sig);
+
+        let early = rms(&sig[(sr * 0.2) as usize..(sr * 0.7) as usize]);
+        let late = rms(&sig[(sr * 2.8) as usize..(sr * 3.5) as usize]);
+        assert!(
+            peak(&sig) < 1.2,
+            "{name} clipped or self-oscillated at 85% feedback (peak={:.3})",
+            peak(&sig)
+        );
+        assert!(
+            late < early * 0.5,
+            "{name} repeats did not decay at 85% feedback (early={early:.4}, late={late:.4})"
+        );
+    }
+}

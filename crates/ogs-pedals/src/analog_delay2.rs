@@ -152,10 +152,10 @@ impl Pedal for AnalogDelay2 {
         self.delay = DelayLine::new(max);
         self.comp.prepare(sample_rate);
         self.exp.prepare(sample_rate);
-        // BBD bandwidth limited, dark repeats
-        self.fb_lp.set_cutoff(sample_rate, 4500.0);
+        // BBD bandwidth limited, warm dark repeats
+        self.fb_lp.set_cutoff(sample_rate, 2800.0);
         self.fb_hp
-            .set(BiquadKind::HighPass, sample_rate, 60.0, 0.707, 0.0);
+            .set(BiquadKind::HighPass, sample_rate, 80.0, 0.707, 0.0);
         self.wow.prepare(sample_rate);
         self.wow.set_freq(0.4);
         self.dc.set_sample_rate(sample_rate);
@@ -183,17 +183,18 @@ impl Pedal for AnalogDelay2 {
             let wow = self.wow.tick() * 2.0; // +/- 2 samples
             let d = (base_delay + wow).max(1.0);
             let delayed = self.delay.read_linear(d);
-            let mut fb = delayed;
-            fb = self.fb_lp.process(fb);
+            // Expand the BBD output once so both the wet mix and the feedback
+            // path track at unity gain with the input compressor.
+            let wet = clamp(self.exp.process(delayed), -1.5, 1.5);
+            let mut fb = self.fb_lp.process(wet);
             fb = self.fb_hp.process(fb);
-            fb = self.exp.process(fb);
             fb = clamp(fb, -1.2, 1.2);
 
             let mut to_delay = self.comp.process(inp + fb * feedback);
             to_delay = clamp(to_delay, -1.5, 1.5);
             self.delay.push(to_delay);
 
-            let out = inp + delayed * mix;
+            let out = inp + wet * mix;
             *s = clamp(self.dc.process(out), -1.5, 1.5);
         }
     }

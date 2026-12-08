@@ -2220,6 +2220,7 @@ mod tests {
     fn force_resync_after_ui_preset_load() {
         let mut plugin = OpenGuitarSounds::default();
         plugin.sync_params();
+        assert!(!plugin.board.enabled[0]);
 
         // Pretend a preset was applied straight to the board, with a different
         // order, bypass and parameter value.
@@ -2232,11 +2233,11 @@ mod tests {
         let green = preset
             .slot_mut(PedalKind::GreenOverdrive)
             .expect("green slot");
-        green.enabled = false;
+        green.enabled = true;
         green.set("drive", 0.9);
         plugin.board.sync_from_board(&preset);
         assert_eq!(plugin.board.order, [1, 2, 3, 4, 5, 6, 0]);
-        assert!(!plugin.board.enabled[0]);
+        assert!(plugin.board.enabled[0]);
 
         // The editor asks for a full re-apply after writing the parameters.
         plugin
@@ -2247,7 +2248,7 @@ mod tests {
 
         // Everything is back to the host parameters, including the order.
         assert_eq!(plugin.board.order, ogs_core::board::index_to_order7(0));
-        assert!(plugin.board.enabled[0]);
+        assert!(!plugin.board.enabled[0]);
         assert!((plugin.board.pedal_mut(0).unwrap().get_param("drive") - 0.4).abs() < 1e-6);
     }
 
@@ -2255,13 +2256,14 @@ mod tests {
     fn pc_preset_values_survive_sync_params() {
         let mut plugin = OpenGuitarSounds::default();
         plugin.sync_params();
+        assert!(!plugin.board.enabled[0]);
 
         let mut preset = Board::default();
         preset.move_slot(0, 6);
         let green = preset
             .slot_mut(PedalKind::GreenOverdrive)
             .expect("green slot");
-        green.enabled = false;
+        green.enabled = true;
         green.set("drive", 0.2);
         // Program changes apply the preset straight to the runtime board.
         plugin.board.sync_from_board(&preset);
@@ -2270,7 +2272,7 @@ mod tests {
         // survive the next block.
         plugin.sync_params();
         assert_eq!(plugin.board.order, [1, 2, 3, 4, 5, 6, 0]);
-        assert!(!plugin.board.enabled[0]);
+        assert!(plugin.board.enabled[0]);
         assert!((plugin.board.pedal_mut(0).unwrap().get_param("drive") - 0.2).abs() < 1e-6);
     }
 
@@ -2278,25 +2280,25 @@ mod tests {
     fn midi_bypass_survives_sync_params() {
         let mut plugin = OpenGuitarSounds::default();
         plugin.sync_params();
-        assert!(plugin.board.enabled[0]);
+        assert!(!plugin.board.enabled[0]);
 
-        // MIDI CC 60 bypasses the overdrive on the board only.
-        plugin.board.enabled[0] = false;
-        plugin.sync_params();
-        assert!(
-            !plugin.board.enabled[0],
-            "sync_params undid the MIDI bypass"
-        );
-
-        // MIDI un-bypasses it again; the host parameter still says "on".
+        // MIDI CC 60 engages the overdrive on the board only.
         plugin.board.enabled[0] = true;
         plugin.sync_params();
-        assert!(plugin.board.enabled[0]);
+        assert!(
+            plugin.board.enabled[0],
+            "sync_params undid the MIDI bypass override"
+        );
 
-        // A host change to the same parameter is applied on the next block.
-        set_gd_on(&mut plugin, false);
+        // MIDI bypasses it again; the host parameter still says "off".
+        plugin.board.enabled[0] = false;
         plugin.sync_params();
         assert!(!plugin.board.enabled[0]);
+
+        // A host change to the same parameter is applied on the next block.
+        set_gd_on(&mut plugin, true);
+        plugin.sync_params();
+        assert!(plugin.board.enabled[0]);
     }
 
     #[test]

@@ -88,14 +88,14 @@ impl Default for GreenOverdrive {
 }
 
 impl GreenOverdrive {
-    /// Gain into the clipping stage for the current drive knob.
+    /// Gain into the clipping stage for the current drive knob (exponential audio taper).
     fn drive_gain(&self) -> f32 {
-        1.0 + self.drive * 60.0
+        1.8 * 32.0f32.powf(self.drive)
     }
 
-    /// Output gain for the current level knob.
+    /// Output gain for the current level knob (audio taper, unity around 50%).
     fn output_gain(&self) -> f32 {
-        self.level * 1.5
+        self.level * self.level * 1.6 + self.level * 0.4
     }
 
     fn update_targets(&mut self) {
@@ -112,23 +112,22 @@ impl GreenOverdrive {
 
     fn update(&mut self) {
         let sr = self.sr;
-        // TS clipping stage HP ~720Hz
-        self.in_hp.set_cutoff(sr, 720.0);
-        // mid emphasis
-        self.pre_mid.set(BiquadKind::Peak, sr, 720.0, 0.9, 4.0);
-        // tone control: variable lowpass
-        let tone_hz = 700.0 + self.tone * 6000.0;
+        // Gentle sub-bass cleanup that preserves all guitar string fundamentals.
+        self.in_hp.set_cutoff(sr, 45.0);
+        // Classic TS midrange focus around ~720 Hz without wiping out low strings.
+        self.pre_mid.set(BiquadKind::Peak, sr, 750.0, 0.75, 4.5);
+        // Logarithmic tone sweep: warm (~450 Hz) to bright (~5.8 kHz).
+        let tone_hz = 450.0 * (5800.0f32 / 450.0).powf(self.tone);
         self.tone_lp
             .set(BiquadKind::LowPass, sr, tone_hz, 0.707, 0.0);
-        // keep some bite
         self.tone_bright.set(
             BiquadKind::HighShelf,
             sr,
-            2000.0,
+            1800.0,
             0.707,
-            -2.0 + self.tone * 4.0,
+            -4.0 + self.tone * 8.0,
         );
-        self.post_lp.set_cutoff(sr, 12000.0);
+        self.post_lp.set_cutoff(sr, 10000.0);
     }
 }
 
@@ -156,23 +155,19 @@ impl Pedal for GreenOverdrive {
         self.snap_to_targets();
     }
     fn process(&mut self, buffer: &mut [f32]) {
-        // Drive and level are smoothed per sample; the tone filter coefficients
-        // are still recomputed once per block (tone is not smoothed in this PR).
+        // Drive and level are smoothed per sample; tone filters follow the knob per block.
         self.update_targets();
-        let tone_hz = 700.0 + self.tone * 6000.0;
-        self.tone_lp
-            .set(BiquadKind::LowPass, self.sr, tone_hz, 0.707, 0.0);
         for s in buffer.iter_mut() {
             let drive_gain = self.drive_sm.next();
             let level = self.level_sm.next();
-            // Input buffer is mostly transparent
-            let mut x = *s;
-            // HP before clipping stage (classic TS mid hump comes from this)
-            x = self.in_hp.process(x);
+            let mut x = self.in_hp.process(*s);
             x = self.pre_mid.process(x);
-            // Op-amp gain + diode-in-feedback clipping (asymmetric)
-            x = self.os.process(x, |v| asymmetric_diode_clip(v, drive_gain));
-            // Tone control (post clipping)
+            // Non-inverting op-amp clipping stage: asymmetric diode clip plus
+            // subtle clean-signal bleed (keeps attack and note definition).
+            x = self
+                .os
+                .process(x, |v| asymmetric_diode_clip(v, drive_gain) + v * 0.25);
+            // Tone control (post clipping).
             x = self.tone_lp.process(x);
             x = self.tone_bright.process(x);
             x = self.post_lp.process(x);
@@ -263,8 +258,8 @@ mod tests {
         }
         assert!(od.drive_sm.is_settled(), "drive never settled");
         assert!(od.level_sm.is_settled(), "level never settled");
-        assert!((od.drive_sm.current() - (1.0 + 0.9 * 60.0)).abs() < 1e-3);
-        assert!((od.level_sm.current() - 0.6 * 1.5).abs() < 1e-6);
+        assert!((od.drive_sm.current() - od.drive_gain()).abs() < 1e-3);
+        assert!((od.level_sm.current() - od.output_gain()).abs() < 1e-6);
         let steady_step = max_step(&settled);
         let bound = 1.5 * before_step.max(steady_step) + 1e-3;
 

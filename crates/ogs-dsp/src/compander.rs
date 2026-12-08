@@ -58,10 +58,11 @@ impl Compander {
         self.env = coeff * self.env + (1.0 - coeff) * level;
         let env_db = 20.0 * (self.env + 1e-6).log10();
         let gain_db = match self.mode {
-            // 2:1 compressor: reduce gain when loud
+            // 2:1 compressor above -20 dB: reduces gain when loud.
             CompanderMode::Compress => -0.5 * (env_db + 20.0).max(0.0),
-            // 1:2 expander: increase gain when loud
-            CompanderMode::Expand => 0.5 * (env_db + 30.0).max(0.0),
+            // 1:2 expander above -20 dB: exact inverse of the 2:1 compressor so
+            // a Compress -> Expand pair tracks at unity gain.
+            CompanderMode::Expand => (env_db + 20.0).max(0.0),
         };
         // Keep the applied gain in a sane range before converting back to linear.
         let gain_db = clamp(gain_db, -60.0, 12.0);
@@ -144,5 +145,33 @@ mod tests {
                 assert!(y.is_finite(), "output for {x} was {y}");
             }
         }
+    }
+
+    #[test]
+    fn compress_then_expand_tracks_unity_gain() {
+        let sr = 48_000.0;
+        let mut comp = Compander::new(CompanderMode::Compress);
+        let mut exp = Compander::new(CompanderMode::Expand);
+        comp.prepare(sr);
+        exp.prepare(sr);
+
+        let amp = 0.316f32; // -10 dBFS, well above the -20 dB threshold
+        let mut out_sq = 0.0f64;
+        let mut in_sq = 0.0f64;
+        let total = 48_000;
+        let settle = 24_000;
+        for i in 0..total {
+            let x = amp * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / sr).sin();
+            let y = exp.process(comp.process(x));
+            if i >= settle {
+                in_sq += (x as f64) * (x as f64);
+                out_sq += (y as f64) * (y as f64);
+            }
+        }
+        let ratio = (out_sq / in_sq).sqrt() as f32;
+        assert!(
+            (ratio - 1.0).abs() < 0.1,
+            "Compress->Expand ratio should be ~1.0, got {ratio}"
+        );
     }
 }

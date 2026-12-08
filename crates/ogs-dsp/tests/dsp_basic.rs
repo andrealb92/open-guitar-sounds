@@ -90,3 +90,85 @@ fn one_pole_filters() {
     assert!((ylp - 1.0).abs() < 0.05);
     assert!(yhp.abs() < 0.05);
 }
+
+fn sine_gain(mut process: impl FnMut(f32) -> f32, sr: f32, freq: f32) -> f32 {
+    let n = (sr * 0.2) as usize;
+    let skip = n / 2;
+    let mut in_sq = 0.0f64;
+    let mut out_sq = 0.0f64;
+    for i in 0..n {
+        let x = (2.0 * std::f32::consts::PI * freq * i as f32 / sr).sin();
+        let y = process(x);
+        if i >= skip {
+            in_sq += (x as f64) * (x as f64);
+            out_sq += (y as f64) * (y as f64);
+        }
+    }
+    (out_sq / in_sq.max(1e-12)).sqrt() as f32
+}
+
+#[test]
+fn biquad_lowpass_and_highpass_have_unity_passband_gain() {
+    let sr = 48_000.0;
+    let mut lp = Biquad::new();
+    lp.set(BiquadKind::LowPass, sr, 4000.0, 0.707, 0.0);
+    let lp_pass = sine_gain(|x| lp.process(x), sr, 200.0);
+    assert!(
+        (lp_pass - 1.0).abs() < 0.02,
+        "LowPass passband gain should be ~1.0, got {lp_pass}"
+    );
+
+    let mut hp = Biquad::new();
+    hp.set(BiquadKind::HighPass, sr, 100.0, 0.707, 0.0);
+    let hp_pass = sine_gain(|x| hp.process(x), sr, 2000.0);
+    assert!(
+        (hp_pass - 1.0).abs() < 0.02,
+        "HighPass passband gain should be ~1.0, got {hp_pass}"
+    );
+}
+
+#[test]
+fn biquad_shelves_apply_exact_db_and_unity_other_band() {
+    let sr = 48_000.0;
+    let expected_boost = 10.0f32.powf(6.0 / 20.0);
+
+    let mut ls = Biquad::new();
+    ls.set(BiquadKind::LowShelf, sr, 400.0, 0.707, 6.0);
+    let ls_low = sine_gain(|x| ls.process(x), sr, 40.0);
+    ls.reset();
+    let ls_high = sine_gain(|x| ls.process(x), sr, 8000.0);
+    assert!(
+        (ls_low - expected_boost).abs() < 0.05,
+        "LowShelf +6 dB low-band gain should be ~{expected_boost}, got {ls_low}"
+    );
+    assert!(
+        (ls_high - 1.0).abs() < 0.03,
+        "LowShelf +6 dB high-band gain should stay ~1.0, got {ls_high}"
+    );
+
+    let mut hs = Biquad::new();
+    hs.set(BiquadKind::HighShelf, sr, 1500.0, 0.707, 6.0);
+    let hs_low = sine_gain(|x| hs.process(x), sr, 80.0);
+    hs.reset();
+    let hs_high = sine_gain(|x| hs.process(x), sr, 10_000.0);
+    assert!(
+        (hs_low - 1.0).abs() < 0.03,
+        "HighShelf +6 dB low-band gain should stay ~1.0, got {hs_low}"
+    );
+    assert!(
+        (hs_high - expected_boost).abs() < 0.08,
+        "HighShelf +6 dB high-band gain should be ~{expected_boost}, got {hs_high}"
+    );
+}
+
+#[test]
+fn oversample_4x_identity_is_unity_gain() {
+    let sr = 48_000.0;
+    let mut os = Oversample4x::new();
+    os.prepare(sr);
+    let gain = sine_gain(|x| os.process(x, |v| v), sr, 440.0);
+    assert!(
+        (gain - 1.0).abs() < 0.03,
+        "Oversample4x identity gain should be ~1.0, got {gain}"
+    );
+}

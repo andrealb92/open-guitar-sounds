@@ -5,10 +5,10 @@
   "name_mode": "Both",
   "board": {
     "slots": [
-      {"kind": "green-overdrive", "enabled": true, "params": [["drive",0.4],["tone",0.55],["level",0.5]]},
-      {"kind": "amber-distortion", "enabled": true, "params": [["dist",0.5],["tone",0.5],["level",0.5]]},
-      {"kind": "blue-chorus-vibrato", "enabled": true, "params": [["rate",0.35],["depth",0.5],["level",0.7],["mode",0.0]]},
-      {"kind": "phase-90", "enabled": true, "params": [["speed",0.35]]},
+      {"kind": "green-overdrive", "enabled": false, "params": [["drive",0.4],["tone",0.55],["level",0.5]]},
+      {"kind": "amber-distortion", "enabled": false, "params": [["dist",0.5],["tone",0.5],["level",0.5]]},
+      {"kind": "blue-chorus-vibrato", "enabled": false, "params": [["rate",0.35],["depth",0.5],["level",0.7],["mode",0.0]]},
+      {"kind": "phase-90", "enabled": false, "params": [["speed",0.35]]},
       {"kind": "digital-delay-3", "enabled": false, "params": [["time",0.35],["feedback",0.35],["level",0.4],["hold",0.0]]},
       {"kind": "analog-delay-2", "enabled": false, "params": [["repeat_rate",0.35],["echo",0.35],["intensity",0.4]]},
       {"kind": "cab-sim", "enabled": true, "params": [["low",0.5],["mid",0.5],["high",0.5],["presence",0.5],["output",0.5]]}

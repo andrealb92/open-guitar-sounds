@@ -165,31 +165,31 @@ impl Default for OgsParams {
                     s.trim().parse().ok()
                 })),
 
-            gd_on: BoolParam::new("Green Overdrive On", true),
+            gd_on: BoolParam::new("Green Overdrive On", false),
             gd_drive: pct("Green Overdrive Drive", 0.4),
             gd_tone: pct("Green Overdrive Tone", 0.55),
             gd_level: pct("Green Overdrive Level", 0.5),
 
-            as_on: BoolParam::new("Amber Distortion On", true),
+            as_on: BoolParam::new("Amber Distortion On", false),
             as_dist: pct("Amber Distortion Dist", 0.5),
             as_tone: pct("Amber Distortion Tone", 0.5),
             as_level: pct("Amber Distortion Level", 0.5),
 
-            ch_on: BoolParam::new("Blue Chorus On", true),
+            ch_on: BoolParam::new("Blue Chorus On", false),
             ch_rate: pct("CH Rate", 0.35),
             ch_depth: pct("CH Depth", 0.5),
             ch_level: pct("CH Level", 0.7),
             ch_vibrato: BoolParam::new("CH Vibrato", false),
 
-            ph_on: BoolParam::new("90 Phase On", true),
+            ph_on: BoolParam::new("90 Phase On", false),
             ph_speed: pct("PH Speed", 0.35),
 
-            ad_on: BoolParam::new("Analog Delay 2 On", true),
+            ad_on: BoolParam::new("Analog Delay 2 On", false),
             ad_rate: pct("AD Repeat Rate", 0.35),
             ad_echo: pct("AD Echo", 0.35),
             ad_intensity: pct("AD Intensity", 0.4),
 
-            dd_on: BoolParam::new("Digital Delay 3 On", true),
+            dd_on: BoolParam::new("Digital Delay 3 On", false),
             dd_time: pct("DD Time", 0.35),
             dd_feedback: pct("DD F.Back", 0.35),
             dd_level: pct("DD E.Level", 0.4),
