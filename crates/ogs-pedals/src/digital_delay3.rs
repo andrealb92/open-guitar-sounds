@@ -2,7 +2,7 @@ use ogs_core::pedal::{ControlKind, Pedal, PedalCategory, PedalControl, PedalMeta
 use ogs_dsp::biquad::{Biquad, BiquadKind};
 use ogs_dsp::delay_line::DelayLine;
 use ogs_dsp::smoother::Smoother;
-use ogs_dsp::util::{clamp, DcBlock, OnePoleLp};
+use ogs_dsp::util::{clamp, DcBlock};
 
 static CONTROLS: &[PedalControl] = &[
     PedalControl {
@@ -63,7 +63,8 @@ pub struct DigitalDelay3 {
     level: f32,
     hold: bool,
     delay: DelayLine,
-    lp: OnePoleLp,
+    /// Vintage DD-3 2nd-order PCM anti-aliasing lowpass (~8.5 kHz).
+    lp: Biquad,
     hp: Biquad,
     dc: DcBlock,
     /// Delay time in samples, smoothed per sample.
@@ -83,7 +84,7 @@ impl Default for DigitalDelay3 {
             level: 0.4,
             hold: false,
             delay: DelayLine::new(96000), // 2s at 48k
-            lp: OnePoleLp::new(),
+            lp: Biquad::new(),
             hp: Biquad::new(),
             dc: DcBlock::new(),
             time_sm: Smoother::new(0.0),
@@ -153,9 +154,10 @@ impl Pedal for DigitalDelay3 {
         self.sr = sample_rate;
         let max = ((sample_rate * 1.0) as usize).max(1024); // up to 1s (DD-3 goes to 800ms)
         self.delay = DelayLine::new(max);
-        self.lp.set_cutoff(sample_rate, 9000.0); // gentle rolloff, cleaner than analog
+        self.lp
+            .set(BiquadKind::LowPass, sample_rate, 8500.0, 0.707, 0.0);
         self.hp
-            .set(BiquadKind::HighPass, sample_rate, 30.0, 0.707, 0.0);
+            .set(BiquadKind::HighPass, sample_rate, 35.0, 0.707, 0.0);
         self.dc.set_sample_rate(sample_rate);
         self.configure_smoothers();
         self.snap_to_targets();

@@ -4,7 +4,7 @@ use ogs_dsp::compander::{Compander, CompanderMode};
 use ogs_dsp::delay_line::DelayLine;
 use ogs_dsp::lfo::{Lfo, LfoShape};
 use ogs_dsp::smoother::Smoother;
-use ogs_dsp::util::{clamp, DcBlock, OnePoleLp};
+use ogs_dsp::util::{clamp, fast_tanh, DcBlock};
 
 static CONTROLS: &[PedalControl] = &[
     PedalControl {
@@ -63,7 +63,9 @@ pub struct BlueChorusVibrato {
     de_emph: Biquad,
     comp: Compander,
     exp: Compander,
-    anti_alias: OnePoleLp,
+    /// MN3002 BBD 2nd-order anti-aliasing and reconstruction filters (~3.6 kHz).
+    anti_alias: Biquad,
+    reconstruct: Biquad,
     dc: DcBlock,
     /// Modulation depth (0..1), smoothed per sample.
     depth_sm: Smoother,
@@ -87,7 +89,8 @@ impl Default for BlueChorusVibrato {
             de_emph: Biquad::new(),
             comp: Compander::new(CompanderMode::Compress),
             exp: Compander::new(CompanderMode::Expand),
-            anti_alias: OnePoleLp::new(),
+            anti_alias: Biquad::new(),
+            reconstruct: Biquad::new(),
             dc: DcBlock::new(),
             depth_sm: Smoother::new(0.0),
             level_sm: Smoother::new(0.0),
@@ -124,14 +127,17 @@ impl Pedal for BlueChorusVibrato {
         self.delay = DelayLine::new(max);
         self.lfo.prepare(sample_rate);
         self.lfo.set_freq(Self::rate_hz(self.rate));
-        // BBD-ish pre/de-emphasis
+        // BBD pre/de-emphasis and MN3002 2nd-order anti-alias / reconstruction LPFs
         self.pre_emph
-            .set(BiquadKind::HighShelf, sample_rate, 1200.0, 0.707, 6.0);
+            .set(BiquadKind::HighShelf, sample_rate, 1500.0, 0.707, 6.0);
         self.de_emph
-            .set(BiquadKind::HighShelf, sample_rate, 1200.0, 0.707, -6.0);
+            .set(BiquadKind::HighShelf, sample_rate, 1500.0, 0.707, -6.0);
         self.comp.prepare(sample_rate);
         self.exp.prepare(sample_rate);
-        self.anti_alias.set_cutoff(sample_rate, 5000.0); // BBD bandwidth limit
+        self.anti_alias
+            .set(BiquadKind::LowPass, sample_rate, 3600.0, 0.707, 0.0);
+        self.reconstruct
+            .set(BiquadKind::LowPass, sample_rate, 3800.0, 0.707, 0.0);
         self.dc.set_sample_rate(sample_rate);
         self.depth_sm.set_time_ms(sample_rate, 10.0);
         self.level_sm.set_time_ms(sample_rate, 10.0);
@@ -145,37 +151,41 @@ impl Pedal for BlueChorusVibrato {
         self.comp.reset();
         self.exp.reset();
         self.anti_alias.reset();
+        self.reconstruct.reset();
         self.dc.reset();
         self.snap_to_targets();
     }
     fn process(&mut self, buffer: &mut [f32]) {
         self.update_targets();
         let sr = self.sr;
-        // CE-1 chorus delay ~5-8ms base, vibrato deeper.
+        // CE-1 chorus delay ~6.5 ms base, vibrato deeper.
         //
         // Limitation: toggling chorus/vibrato switches `base_ms` and the depth
         // scale instantly; only `depth` and `level` are smoothed. A mode change
         // can therefore click, and smoothing the mode transition is left for a
         // later change.
-        let base_ms = if self.vibrato { 5.0 } else { 6.5 };
-        let depth_scale_ms = if self.vibrato { 3.5 } else { 2.5 };
+        let base_ms = if self.vibrato { 6.0 } else { 6.8 };
+        let depth_scale_ms = if self.vibrato { 4.2 } else { 2.8 };
         let base = base_ms * 0.001 * sr;
         let depth_scale = depth_scale_ms * 0.001 * sr;
         self.lfo.set_freq(Self::rate_hz(self.rate));
         for s in buffer.iter_mut() {
-            let inp = *s;
+            // Classic CE-1 analog preamp subtle warmth.
+            let inp = fast_tanh(*s * 1.1) / 1.1;
             let depth = depth_scale * self.depth_sm.next();
             let level = self.level_sm.next();
-            // compander in
+            // Compander + MN3002 BBD soft saturation + anti-alias filter.
             let mut x = self.comp.process(inp);
             x = self.pre_emph.process(x);
             x = self.anti_alias.process(x);
+            x = fast_tanh(x * 1.2) / 1.2;
             self.delay.push(x);
 
             let lfo = self.lfo.tick();
             let d = (base + lfo * depth).max(1.0);
             let wet = self.delay.read_linear(d);
-            let mut wet = self.de_emph.process(wet);
+            let mut wet = self.reconstruct.process(wet);
+            wet = self.de_emph.process(wet);
             wet = self.exp.process(wet);
             wet = self.dc.process(wet);
 
@@ -285,5 +295,24 @@ mod tests {
             glide_step <= bound,
             "output jumped by {glide_step} (bound {bound})"
         );
+    }
+
+    #[test]
+    fn extreme_and_non_finite_spikes_do_not_poison_state() {
+        let mut chorus = BlueChorusVibrato::default();
+        chorus.prepare(SR, 256);
+        let mut spike = vec![0.0; 64];
+        spike[0] = 1.0e8;
+        spike[1] = -1.0e8;
+        spike[2] = f32::INFINITY;
+        spike[3] = f32::NEG_INFINITY;
+        spike[4] = f32::NAN;
+        chorus.process(&mut spike);
+        assert!(spike.iter().all(|v| v.is_finite()));
+
+        let mut follow = tone(256, 0);
+        chorus.process(&mut follow);
+        assert!(follow.iter().all(|v| v.is_finite()));
+        assert!(follow.iter().any(|v| v.abs() > 1e-3));
     }
 }

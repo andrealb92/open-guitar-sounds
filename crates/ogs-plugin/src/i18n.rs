@@ -61,6 +61,7 @@ const STRINGS: &[(&str, [&str; 3])] = &[
     ("name_mode", ["Name Mode", "Modo de Nome", "Modo de Nombre"]),
     ("save", ["Save", "Salvar", "Guardar"]),
     ("load", ["Load", "Carregar", "Cargar"]),
+    ("zoom_fit", ["Max", "Máx", "Máx"]),
     ("midi_target", ["MIDI Target", "Alvo MIDI", "Destino MIDI"]),
     ("learn", ["Learn", "Aprender", "Aprender"]),
     ("cancel", ["Cancel", "Cancelar", "Cancelar"]),

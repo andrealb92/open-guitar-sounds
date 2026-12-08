@@ -1,6 +1,6 @@
 use crate::ir::{IrData, MAX_IR_SAMPLES};
 use ogs_dsp::biquad::{Biquad, BiquadKind};
-use ogs_dsp::util::{clamp, DcBlock};
+use ogs_dsp::util::{clamp, fast_tanh, DcBlock};
 
 /// Sample rate used when an in-memory IR carries none. The WAV loader rejects a
 /// zero rate, so this only affects IRs built in code.
@@ -278,8 +278,13 @@ impl CabSim {
         if len == 0 {
             return x;
         }
+        // Subtle tube power-amp / output-transformer warmth before the speaker
+        // cone: virtually linear on clean signals, gently rounds into warm
+        // even/odd harmonic bloom when pushed by overdrive or distortion pedals.
+        let x_clamped = clamp(x, -4.0, 4.0);
+        let driven = fast_tanh((x_clamped + 0.045 * x_clamped * x_clamped) * 0.85) / 0.85;
         self.pos = if self.pos == 0 { len - 1 } else { self.pos - 1 };
-        self.ring[self.pos] = x;
+        self.ring[self.pos] = driven;
         // direct convolution
         let mut acc = 0.0f32;
         let mut idx = self.pos;

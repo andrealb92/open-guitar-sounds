@@ -50,10 +50,14 @@ pub struct GreenOverdrive {
     drive: f32,
     tone: f32,
     level: f32,
-    // input buffer / HP (TS has ~720Hz HP in clipping stage)
+    // Input coupling HPF (~35 Hz) and gentle mid focus.
     in_hp: OnePoleHp,
     pre_mid: Biquad,
-    // tone section
+    // Authentic TS non-inverting clipping stage filters (run at 4x oversampled rate):
+    // 720 Hz HPF in the feedback gain branch (4.7k + 47nF) and 4.5 kHz feedback cap (51pF).
+    clip_hp: OnePoleHp,
+    fb_lp: OnePoleLp,
+    // Active TS post-clipping tone section.
     tone_lp: Biquad,
     tone_bright: Biquad,
     post_lp: OnePoleLp,
@@ -74,6 +78,8 @@ impl Default for GreenOverdrive {
             level: 0.5,
             in_hp: OnePoleHp::new(),
             pre_mid: Biquad::new(),
+            clip_hp: OnePoleHp::new(),
+            fb_lp: OnePoleLp::new(),
             tone_lp: Biquad::new(),
             tone_bright: Biquad::new(),
             post_lp: OnePoleLp::new(),
@@ -90,12 +96,12 @@ impl Default for GreenOverdrive {
 impl GreenOverdrive {
     /// Gain into the clipping stage for the current drive knob (exponential audio taper).
     fn drive_gain(&self) -> f32 {
-        1.8 * 32.0f32.powf(self.drive)
+        2.2 * 35.0f32.powf(self.drive)
     }
 
     /// Output gain for the current level knob (audio taper, unity around 50%).
     fn output_gain(&self) -> f32 {
-        self.level * self.level * 1.6 + self.level * 0.4
+        self.level * self.level * 1.5 + self.level * 0.42
     }
 
     fn update_targets(&mut self) {
@@ -110,24 +116,31 @@ impl GreenOverdrive {
         self.level_sm.reset(level);
     }
 
-    fn update(&mut self) {
+    fn update_tone(&mut self) {
         let sr = self.sr;
-        // Gentle sub-bass cleanup that preserves all guitar string fundamentals.
-        self.in_hp.set_cutoff(sr, 45.0);
-        // Classic TS midrange focus around ~720 Hz without wiping out low strings.
-        self.pre_mid.set(BiquadKind::Peak, sr, 750.0, 0.75, 4.5);
-        // Logarithmic tone sweep: warm (~450 Hz) to bright (~5.8 kHz).
-        let tone_hz = 450.0 * (5800.0f32 / 450.0).powf(self.tone);
+        let tone_hz = 500.0 * (4800.0f32 / 500.0).powf(self.tone);
         self.tone_lp
             .set(BiquadKind::LowPass, sr, tone_hz, 0.707, 0.0);
         self.tone_bright.set(
             BiquadKind::HighShelf,
             sr,
-            1800.0,
+            1600.0,
             0.707,
-            -4.0 + self.tone * 8.0,
+            -3.5 + self.tone * 7.5,
         );
-        self.post_lp.set_cutoff(sr, 10000.0);
+    }
+
+    fn update(&mut self) {
+        let sr = self.sr;
+        // Input coupling HPF (~35 Hz) preserves full guitar bass.
+        self.in_hp.set_cutoff(sr, 35.0);
+        // Classic TS midrange focus around ~720 Hz.
+        self.pre_mid.set(BiquadKind::Peak, sr, 720.0, 0.85, 2.5);
+        // 4x oversampled feedback-stage filters: 720 Hz (4.7k + 47nF) & 4.5 kHz (51pF).
+        self.clip_hp.set_cutoff(sr * 4.0, 720.0);
+        self.fb_lp.set_cutoff(sr * 4.0, 4500.0);
+        self.update_tone();
+        self.post_lp.set_cutoff(sr, 7500.0);
     }
 }
 
@@ -147,6 +160,8 @@ impl Pedal for GreenOverdrive {
     fn reset(&mut self) {
         self.in_hp.reset();
         self.pre_mid.reset();
+        self.clip_hp.reset();
+        self.fb_lp.reset();
         self.tone_lp.reset();
         self.tone_bright.reset();
         self.post_lp.reset();
@@ -162,12 +177,17 @@ impl Pedal for GreenOverdrive {
             let level = self.level_sm.next();
             let mut x = self.in_hp.process(*s);
             x = self.pre_mid.process(x);
-            // Non-inverting op-amp clipping stage: asymmetric diode clip plus
-            // subtle clean-signal bleed (keeps attack and note definition).
-            x = self
-                .os
-                .process(x, |v| asymmetric_diode_clip(v, drive_gain) + v * 0.25);
-            // Tone control (post clipping).
+            // Authentic TS-808/TS9 non-inverting op-amp clipping stage:
+            // clean input summed in parallel with the 720 Hz HPF diode-clipped branch.
+            let clip_hp = &mut self.clip_hp;
+            let fb_lp = &mut self.fb_lp;
+            x = self.os.process(x, |v| {
+                let hp = clip_hp.process(v);
+                let clipped = asymmetric_diode_clip(hp, drive_gain);
+                let smoothed = fb_lp.process(clipped);
+                v * 0.6 + smoothed
+            });
+            // Active TS tone control (post clipping).
             x = self.tone_lp.process(x);
             x = self.tone_bright.process(x);
             x = self.post_lp.process(x);
@@ -181,14 +201,14 @@ impl Pedal for GreenOverdrive {
         // green/amber role swap.
         match id {
             "drive" | "dist" => self.drive = v,
-            "tone" => self.tone = v,
+            "tone" => {
+                self.tone = v;
+                self.update_tone();
+            }
             "level" => self.level = v,
             _ => {}
         }
         self.update_targets();
-        // Only the tone filter responds to `tone` here; drive and level glide
-        // from the audio thread.
-        self.update();
     }
     fn get_param(&self, id: &str) -> f32 {
         match id {
