@@ -6,66 +6,178 @@ use nih_plug_vizia::vizia::vg;
 use parking_lot::Mutex;
 use std::sync::Arc;
 
-use super::theme::{CableJacket, CableRouting, PSU_MAX_MA};
+use super::theme::{CableJacket, CableRouting, PEDALS, PSU_MAX_MA, PX_PER_MM};
 
 /// Horizontal padding from the pedalboard deck edge to the outer pedals.
-pub const DECK_PAD_X: f32 = 42.0;
+pub const DECK_PAD_X: f32 = 34.0;
 /// Vertical padding from the pedalboard deck edge to the top/bottom pedal rows.
-pub const DECK_PAD_Y: f32 = 18.0;
-/// Logical width of one stompbox enclosure.
-pub const PEDAL_W: f32 = 204.0;
-/// Logical height of one stompbox enclosure.
-pub const PEDAL_H: f32 = 296.0;
-/// Horizontal gap between adjacent pedals (room for side 1/4" jacks and patch plugs).
-pub const PEDAL_COL_GAP: f32 = 54.0;
-/// Vertical gap between the top and bottom pedal rows (center cable channel).
-pub const PEDAL_ROW_GAP: f32 = 34.0;
+pub const DECK_PAD_Y: f32 = 14.0;
+/// Gap between adjacent pedals in a row, in millimetres (room for 1/4" plugs).
+pub const PEDAL_GAP_MM: f32 = 24.0;
+/// Gap between adjacent pedals in a row, in logical pixels.
+pub const PEDAL_GAP: f32 = PEDAL_GAP_MM * PX_PER_MM;
+/// Vertical gap between the two pedal rows (centre cable channel), in millimetres.
+pub const ROW_GAP_MM: f32 = 32.0;
+/// Vertical gap between the two pedal rows, in logical pixels.
+pub const ROW_GAP: f32 = ROW_GAP_MM * PX_PER_MM;
+/// Thin editor strip above each pedal (drag handle, slot number, reorder arrows).
+pub const STRIP_H: f32 = 14.0;
+/// Width of the isolated power supply / MIDI column, in millimetres.
+pub const PSU_COL_MM: f32 = 150.0;
+/// Width of the isolated power supply / MIDI column, in logical pixels.
+pub const PSU_COL_W: f32 = PSU_COL_MM * PX_PER_MM;
+/// Widest possible row: the CE-1 plus the three widest compact pedals and their gaps
+/// (260 + 94 + 73 + 73 + 3 * 24 = 572 mm). A unit test keeps this in sync with `PEDALS`.
+pub const MAX_ROW_MM: f32 = 572.0;
 
-/// Total logical width of the pedalboard deck.
-pub const DECK_W: f32 = DECK_PAD_X * 2.0 + PEDAL_W * 4.0 + PEDAL_COL_GAP * 3.0;
-/// Total logical height of the pedalboard deck.
-pub const DECK_H: f32 = DECK_PAD_Y * 2.0 + PEDAL_H * 2.0 + PEDAL_ROW_GAP;
+/// Total logical width of the pedalboard deck. Fixed so reordering never resizes the board.
+pub const DECK_W: f32 = DECK_PAD_X * 2.0 + MAX_ROW_MM * PX_PER_MM;
+/// Total logical height of the pedalboard deck. The CE-1 contributes its depth to exactly one
+/// row, so the sum of both rows is constant regardless of chain order.
+pub const DECK_H: f32 = DECK_PAD_Y * 2.0 + (180.0 + 129.0) * PX_PER_MM + 2.0 * STRIP_H + ROW_GAP;
 
-/// Top-left `(x, y)` and `(w, h)` of slot `slot_idx` (`0..8`) relative to a deck origin `(dx, dy)`.
-pub fn slot_rect(dx: f32, dy: f32, slot_idx: usize) -> (f32, f32, f32, f32) {
-    let col = slot_idx % 4;
-    let row = slot_idx / 4;
-    let x = dx + DECK_PAD_X + col as f32 * (PEDAL_W + PEDAL_COL_GAP);
-    let y = dy + DECK_PAD_Y + row as f32 * (PEDAL_H + PEDAL_ROW_GAP);
-    (x, y, PEDAL_W, PEDAL_H)
+/// An axis-aligned rectangle in deck coordinates.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
 }
 
-/// Returns which pedal slot (`0..7`) contains or is closest to `(px, py)` inside the deck bounds.
-pub fn slot_at_point(dx: f32, dy: f32, dw: f32, dh: f32, px: f32, py: f32) -> Option<usize> {
-    if px < dx || px > dx + dw || py < dy || py > dy + dh {
-        return None;
+impl Rect {
+    pub fn contains(&self, px: f32, py: f32) -> bool {
+        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
     }
-    let rel_x = px - (dx + DECK_PAD_X);
-    let rel_y = py - (dy + DECK_PAD_Y);
-    let col_pitch = PEDAL_W + PEDAL_COL_GAP;
-    let col = ((rel_x + PEDAL_COL_GAP * 0.5) / col_pitch)
-        .floor()
-        .clamp(0.0, 3.0) as usize;
-    let row = if rel_y < PEDAL_H + PEDAL_ROW_GAP * 0.5 {
+
+    pub fn center(&self) -> (f32, f32) {
+        (self.x + self.w * 0.5, self.y + self.h * 0.5)
+    }
+}
+
+/// Physical placement of the seven pedals and the power/MIDI column for one chain order.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BoardLayout {
+    /// Height of each row, including the editor strip above its pedals.
+    pub row_h: [f32; 2],
+    /// Top edge of each row.
+    pub row_y: [f32; 2],
+    /// Face rectangle (without the editor strip) of the pedal at each chain position.
+    pub pedals: [Rect; 7],
+    /// Power supply / MIDI column.
+    pub psu: Rect,
+    /// Row that holds the power supply / MIDI column.
+    pub psu_row: usize,
+}
+
+/// Face size of a pedal in logical pixels, from its real enclosure dimensions.
+pub fn pedal_face_size(idx: usize) -> (f32, f32) {
+    let spec = PEDALS[idx];
+    (spec.width_mm * PX_PER_MM, spec.depth_mm * PX_PER_MM)
+}
+
+/// Side 1/4" jack height as a fraction of the pedal depth, per model.
+pub fn jack_y_frac(idx: usize) -> f32 {
+    match idx {
+        2 => 0.20, // CE-1 jacks sit on the top panel
+        3 => 0.34, // MXR
+        _ => 0.28, // TS and Boss compacts
+    }
+}
+
+/// Computes the physical board layout for a chain order (pedal indices by chain position).
+pub fn compute_layout(order: &[usize; 7]) -> BoardLayout {
+    let mut row_h = [0.0f32; 2];
+    let mut row_w = [0.0f32; 2];
+    for (pos, &idx) in order.iter().enumerate() {
+        let row = pos / 4;
+        let (w, h) = pedal_face_size(idx);
+        row_h[row] = row_h[row].max(h);
+        row_w[row] += w;
+    }
+    row_h[0] += STRIP_H;
+    row_h[1] += STRIP_H;
+    let row_y = [DECK_PAD_Y, DECK_PAD_Y + row_h[0] + ROW_GAP];
+
+    let mut pedals = [Rect::default(); 7];
+    let mut next_x = [DECK_PAD_X; 2];
+    for (pos, &idx) in order.iter().enumerate() {
+        let row = pos / 4;
+        let (w, h) = pedal_face_size(idx);
+        let face_y = row_y[row] + row_h[row] - h;
+        pedals[pos] = Rect {
+            x: next_x[row],
+            y: face_y,
+            w,
+            h,
+        };
+        next_x[row] += w + PEDAL_GAP;
+    }
+
+    // Place the power/MIDI column at the far right of the row with fewer pedals.
+    let free0 = DECK_W - DECK_PAD_X - (next_x[0] - PEDAL_GAP);
+    let free1 = DECK_W - DECK_PAD_X - (next_x[1] - PEDAL_GAP);
+    let psu_row = if free1 >= PSU_COL_W + PEDAL_GAP {
+        1
+    } else if free0 >= PSU_COL_W + PEDAL_GAP {
         0
     } else {
         1
     };
-    let slot = row * 4 + col;
-    // Slot 7 is the PSU + MIDI bay, so clamp drops onto the 7 pedal slots (0..=6).
-    Some(slot.min(6))
+    let psu = Rect {
+        x: DECK_W - DECK_PAD_X - PSU_COL_W,
+        y: row_y[psu_row] + STRIP_H,
+        w: PSU_COL_W,
+        h: row_h[psu_row] - STRIP_H,
+    };
+
+    BoardLayout {
+        row_h,
+        row_y,
+        pedals,
+        psu,
+        psu_row,
+    }
 }
 
-/// Maps a window-space pointer `(px, py)` into a pedal slot (`0..7`) using the deck's actual
-/// rendered bounding box `(dx, dy, dw, dh)` so hit-testing stays exact at any DPI/zoom scale.
-pub fn slot_at_scaled_point(deck_bounds: (f32, f32, f32, f32), px: f32, py: f32) -> Option<usize> {
+/// Returns the chain position whose pedal is nearest to `(px, py)` inside the deck.
+pub fn pedal_at_point(layout: &BoardLayout, px: f32, py: f32) -> Option<usize> {
+    if px < 0.0 || px > DECK_W || py < 0.0 || py > DECK_H {
+        return None;
+    }
+    for (pos, rect) in layout.pedals.iter().enumerate() {
+        if rect.contains(px, py) {
+            return Some(pos);
+        }
+    }
+    let mut best = 0usize;
+    let mut best_d = f32::INFINITY;
+    for (pos, rect) in layout.pedals.iter().enumerate() {
+        let (cx, cy) = rect.center();
+        let d = (px - cx) * (px - cx) + (py - cy) * (py - cy);
+        if d < best_d {
+            best_d = d;
+            best = pos;
+        }
+    }
+    Some(best)
+}
+
+/// Maps a window-space pointer into a chain position using the deck's rendered bounding box.
+pub fn pedal_at_scaled_point(
+    deck_bounds: (f32, f32, f32, f32),
+    px: f32,
+    py: f32,
+    order: &[usize; 7],
+) -> Option<usize> {
     let (dx, dy, dw, dh) = deck_bounds;
     if dw <= 1.0 || dh <= 1.0 {
         return None;
     }
     let norm_x = (px - dx) / dw * DECK_W;
     let norm_y = (py - dy) / dh * DECK_H;
-    slot_at_point(0.0, 0.0, DECK_W, DECK_H, norm_x, norm_y)
+    let layout = compute_layout(order);
+    pedal_at_point(&layout, norm_x, norm_y)
 }
 
 /// Snapshot of board visual state consumed by [`PedalboardDeck`].
@@ -76,8 +188,10 @@ pub struct DeckVisualState {
     pub show_dc_cables: bool,
     pub dragging_from: Option<usize>,
     pub drag_hover_slot: Option<usize>,
-    /// Active/bypass state per visual chain slot `0..7`.
+    /// Active/bypass state per chain position `0..7`.
     pub slot_active: [bool; 7],
+    /// Pedal index at each chain position.
+    pub order: [usize; 7],
 }
 
 impl Data for DeckVisualState {
@@ -118,265 +232,267 @@ impl<L: Lens<Target = DeckVisualState>> View for PedalboardDeck<L> {
         }
         *self.bounds_out.lock() = (b.x, b.y, b.w, b.h);
         let st = self.state.get(cx);
+        let layout = compute_layout(&st.order);
 
         draw_board_frame(canvas, b);
 
-        // Draw 9V DC power harness first so audio patch cables sit cleanly on top of DC wires.
+        // 9V DC harness first, so audio patch cables sit cleanly on top of the DC wires.
         if st.show_dc_cables {
-            draw_dc_power_harness(canvas, b, &st.slot_active);
+            draw_dc_power_harness(canvas, b, &layout, &st.slot_active);
         }
 
-        // Draw audio patch cables according to selected cable management mode.
         if st.cable_routing != CableRouting::Off {
-            draw_audio_patch_cables(canvas, b, st.cable_routing, st.cable_jacket);
+            draw_long_cables(
+                canvas,
+                b,
+                &layout,
+                &st.order,
+                st.cable_routing,
+                st.cable_jacket,
+            );
+        }
+        let _ = (&st.order, st.dragging_from, st.drag_hover_slot);
+    }
+}
+
+/// Audio patch cables and drag highlights drawn on top of the pedals, like a real board where
+/// patch cables loop over the enclosures.
+pub struct PatchCableOverlay<L: Lens<Target = DeckVisualState>> {
+    state: L,
+}
+
+impl<L: Lens<Target = DeckVisualState>> PatchCableOverlay<L> {
+    pub fn new(cx: &mut Context, state: L) -> Handle<'_, Self> {
+        Self { state }
+            .build(cx, |_| {})
+            .bind(state, |mut handle, _| handle.needs_redraw())
+            .hoverable(false)
+    }
+}
+
+impl<L: Lens<Target = DeckVisualState>> View for PatchCableOverlay<L> {
+    fn element(&self) -> Option<&'static str> {
+        Some("patch-cable-overlay")
+    }
+
+    fn draw(&self, cx: &mut DrawContext, canvas: &mut Canvas) {
+        let b = cx.bounds();
+        if b.w < 10.0 || b.h < 10.0 {
+            return;
+        }
+        let st = self.state.get(cx);
+        let layout = compute_layout(&st.order);
+
+        if st.cable_routing != CableRouting::Off {
+            draw_short_cables(
+                canvas,
+                b,
+                &layout,
+                &st.order,
+                st.cable_routing,
+                st.cable_jacket,
+            );
         }
 
-        // Highlight drag-and-drop source and target slots.
         if let Some(from) = st.dragging_from {
-            draw_slot_highlight(canvas, b, from, false);
+            draw_slot_highlight(canvas, b, &layout, from, false);
         }
         if let (Some(from), Some(hover)) = (st.dragging_from, st.drag_hover_slot) {
             if hover != from {
-                draw_slot_highlight(canvas, b, hover, true);
+                draw_slot_highlight(canvas, b, &layout, hover, true);
             }
         }
     }
 }
 
 fn draw_board_frame(canvas: &mut Canvas, b: BoundingBox) {
-    let radius = 14.0;
+    let radius = 12.0;
 
-    // Deep floor shadow under the pedalboard frame.
+    // Soft floor shadow under the board.
     let shadow = vg::Paint::box_gradient(
-        b.x,
-        b.y + 8.0,
+        b.x + 2.0,
+        b.y + 10.0,
         b.w,
         b.h,
         radius,
-        26.0,
-        vg::Color::rgba(0, 0, 0, 195),
+        34.0,
+        vg::Color::rgba(0, 0, 0, 205),
         vg::Color::rgba(0, 0, 0, 0),
     );
     let mut sp = vg::Path::new();
-    sp.rect(b.x - 28.0, b.y - 20.0, b.w + 56.0, b.h + 60.0);
+    sp.rect(b.x - 34.0, b.y - 24.0, b.w + 68.0, b.h + 74.0);
     canvas.fill_path(&sp, &shadow);
 
-    // Dark studio carpet / stage floor visible through the slatted rail gaps.
-    let mut floor = vg::Path::new();
-    floor.rounded_rect(b.x, b.y, b.w, b.h, radius);
+    // Matte black pedalboard deck.
+    let mut board = vg::Path::new();
+    board.rounded_rect(b.x, b.y, b.w, b.h, radius);
     canvas.fill_path(
-        &floor,
-        &vg::Paint::linear_gradient(
+        &board,
+        &vg::Paint::linear_gradient_stops(
             b.x,
             b.y,
             b.x,
             b.y + b.h,
-            vg::Color::rgb(13, 14, 17),
-            vg::Color::rgb(8, 9, 11),
+            [
+                (0.0, vg::Color::rgb(26, 27, 31)),
+                (0.35, vg::Color::rgb(18, 19, 22)),
+                (1.0, vg::Color::rgb(11, 12, 14)),
+            ],
         ),
     );
 
-    // Horizontal black-anodized aluminum rails with velcro strips.
-    let rail_inset_x = 18.0;
-    let rail_w = b.w - rail_inset_x * 2.0;
-    let rail_specs: [(f32, f32); 5] = [
-        (DECK_PAD_Y + 28.0, 68.0),
-        (DECK_PAD_Y + 188.0, 74.0),
-        (DECK_PAD_Y + PEDAL_H + 5.0, 24.0), // Center cable channel rail
-        (DECK_PAD_Y + PEDAL_H + PEDAL_ROW_GAP + 28.0, 68.0),
-        (DECK_PAD_Y + PEDAL_H + PEDAL_ROW_GAP + 188.0, 74.0),
-    ];
-
-    for (idx, (ry_off, rh)) in rail_specs.iter().enumerate() {
-        let rx = b.x + rail_inset_x;
-        let ry = b.y + *ry_off;
-
-        // Rail cast shadow onto stage floor.
-        let mut rsh = vg::Path::new();
-        rsh.rect(rx, ry + *rh, rail_w, 8.0);
-        canvas.fill_path(
-            &rsh,
-            &vg::Paint::linear_gradient(
-                rx,
-                ry + *rh,
-                rx,
-                ry + *rh + 8.0,
-                vg::Color::rgba(0, 0, 0, 145),
-                vg::Color::rgba(0, 0, 0, 0),
-            ),
+    // Fine matte grain.
+    let mut grain = vg::Path::new();
+    let mut seed: u32 = 0x9E37_79B9;
+    let count = (b.w * b.h / 400.0) as usize;
+    for _ in 0..count {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let fx = (seed >> 8) as f32 / (1u32 << 24) as f32;
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let fy = (seed >> 8) as f32 / (1u32 << 24) as f32;
+        grain.rect(
+            b.x + 6.0 + fx * (b.w - 12.0),
+            b.y + 6.0 + fy * (b.h - 12.0),
+            1.0,
+            1.0,
         );
-
-        // Aluminum rail extrusion.
-        let mut rail = vg::Path::new();
-        rail.rounded_rect(rx, ry, rail_w, *rh, 3.0);
-        canvas.fill_path(
-            &rail,
-            &vg::Paint::linear_gradient_stops(
-                rx,
-                ry,
-                rx,
-                ry + *rh,
-                [
-                    (0.0, vg::Color::rgb(52, 55, 64)),
-                    (0.08, vg::Color::rgb(30, 32, 38)),
-                    (0.90, vg::Color::rgb(22, 24, 29)),
-                    (1.0, vg::Color::rgb(12, 13, 16)),
-                ],
-            ),
-        );
-
-        // Velcro loop strip on the four pedal-mounting rails (skip the narrow center channel).
-        if idx != 2 {
-            let v_pad = 6.0;
-            let mut velcro = vg::Path::new();
-            velcro.rounded_rect(rx + 10.0, ry + v_pad, rail_w - 20.0, *rh - v_pad * 2.0, 2.0);
-            canvas.fill_path(&velcro, &vg::Paint::color(vg::Color::rgb(18, 19, 23)));
-
-            // Subtle velcro fabric grain dots.
-            let mut grain = vg::Path::new();
-            let mut seed: u32 = 0x51A7_1001u32.wrapping_add(idx as u32 * 997);
-            for _ in 0..220 {
-                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                let fx = (seed >> 8) as f32 / (1u32 << 24) as f32;
-                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                let fy = (seed >> 8) as f32 / (1u32 << 24) as f32;
-                grain.rect(
-                    rx + 14.0 + fx * (rail_w - 28.0),
-                    ry + v_pad + 2.0 + fy * (*rh - v_pad * 2.0 - 4.0),
-                    1.2,
-                    1.2,
-                );
-            }
-            canvas.fill_path(
-                &grain,
-                &vg::Paint::color(vg::Color::rgba(255, 255, 255, 14)),
-            );
-        } else {
-            // Center cable channel: draw small nylon zip-tie cable clips.
-            for col in 0..4 {
-                let cx = b.x + DECK_PAD_X + col as f32 * (PEDAL_W + PEDAL_COL_GAP) + PEDAL_W * 0.5;
-                let mut clip = vg::Path::new();
-                clip.rounded_rect(cx - 5.0, ry - 1.0, 10.0, *rh + 2.0, 2.0);
-                canvas.fill_path(&clip, &vg::Paint::color(vg::Color::rgb(42, 45, 54)));
-                let mut clip_hi = vg::Paint::color(vg::Color::rgba(255, 255, 255, 28));
-                clip_hi.set_line_width(1.0);
-                canvas.stroke_path(&clip, &clip_hi);
-            }
-        }
-
-        // Top chamfer specular highlight on rail.
-        let mut hi = vg::Path::new();
-        hi.move_to(rx + 2.0, ry + 0.8);
-        hi.line_to(rx + rail_w - 2.0, ry + 0.8);
-        let mut hi_p = vg::Paint::color(vg::Color::rgba(255, 255, 255, 36));
-        hi_p.set_line_width(1.0);
-        canvas.stroke_path(&hi, &hi_p);
     }
+    canvas.fill_path(&grain, &vg::Paint::color(vg::Color::rgba(255, 255, 255, 5)));
 
-    // Left and right heavy anodized aluminum side rails / end-caps.
-    let cap_w = 18.0;
-    for side in [0, 1] {
-        let sx = if side == 0 { b.x } else { b.x + b.w - cap_w };
-        let mut cap = vg::Path::new();
-        cap.rounded_rect(sx, b.y, cap_w, b.h, 6.0);
-        canvas.fill_path(
-            &cap,
-            &vg::Paint::linear_gradient_stops(
-                sx,
-                b.y,
-                sx + cap_w,
-                b.y,
-                [
-                    (0.0, vg::Color::rgb(56, 60, 70)),
-                    (0.45, vg::Color::rgb(34, 37, 44)),
-                    (1.0, vg::Color::rgb(20, 22, 27)),
-                ],
-            ),
-        );
-        // Hex bolts along the side rails.
-        for by in [b.y + 38.0, b.y + b.h * 0.5, b.y + b.h - 38.0] {
-            let bx = sx + cap_w * 0.5;
-            let mut bolt = vg::Path::new();
-            bolt.circle(bx, by, 4.0);
-            canvas.fill_path(&bolt, &vg::Paint::color(vg::Color::rgb(18, 19, 24)));
-            let mut inner = vg::Path::new();
-            inner.circle(bx, by, 2.2);
-            canvas.fill_path(&inner, &vg::Paint::color(vg::Color::rgb(82, 86, 96)));
-        }
-    }
+    // Subtle top-left studio sheen across the deck.
+    let mut sheen = vg::Path::new();
+    sheen.rect(b.x, b.y, b.w, b.h);
+    canvas.fill_path(
+        &sheen,
+        &vg::Paint::radial_gradient(
+            b.x + b.w * 0.22,
+            b.y + b.h * 0.12,
+            b.h * 0.05,
+            b.w * 0.75,
+            vg::Color::rgba(255, 255, 255, 10),
+            vg::Color::rgba(0, 0, 0, 0),
+        ),
+    );
 
-    // Outer frame bevel stroke.
-    let mut border = vg::Path::new();
-    border.rounded_rect(b.x + 0.5, b.y + 0.5, b.w - 1.0, b.h - 1.0, radius);
-    let mut bp = vg::Paint::linear_gradient(
+    // Brushed aluminium perimeter frame with a dark inner rebate.
+    let mut frame_outer = vg::Path::new();
+    frame_outer.rounded_rect(b.x + 1.0, b.y + 1.0, b.w - 2.0, b.h - 2.0, radius);
+    let mut fo = vg::Paint::linear_gradient_stops(
+        b.x,
+        b.y,
+        b.x + b.w,
+        b.y + b.h,
+        [
+            (0.0, vg::Color::rgb(226, 229, 234)),
+            (0.45, vg::Color::rgb(150, 155, 164)),
+            (0.7, vg::Color::rgb(196, 200, 208)),
+            (1.0, vg::Color::rgb(108, 112, 120)),
+        ],
+    );
+    fo.set_line_width(2.6);
+    canvas.stroke_path(&frame_outer, &fo);
+
+    let mut frame_inner = vg::Path::new();
+    frame_inner.rounded_rect(b.x + 4.5, b.y + 4.5, b.w - 9.0, b.h - 9.0, radius - 3.0);
+    let mut fi = vg::Paint::linear_gradient(
         b.x,
         b.y,
         b.x,
         b.y + b.h,
-        vg::Color::rgba(255, 255, 255, 42),
-        vg::Color::rgba(0, 0, 0, 160),
+        vg::Color::rgba(0, 0, 0, 190),
+        vg::Color::rgba(255, 255, 255, 40),
     );
-    bp.set_line_width(1.5);
-    canvas.stroke_path(&border, &bp);
+    fi.set_line_width(1.0);
+    canvas.stroke_path(&frame_inner, &fi);
+
+    // Corner and mid-edge Phillips screws, like a Pedaltrain-style frame.
+    let screws = [
+        (b.x + 12.0, b.y + 12.0),
+        (b.x + b.w - 12.0, b.y + 12.0),
+        (b.x + 12.0, b.y + b.h - 12.0),
+        (b.x + b.w - 12.0, b.y + b.h - 12.0),
+        (b.x + b.w * 0.5, b.y + 10.0),
+        (b.x + b.w * 0.5, b.y + b.h - 10.0),
+    ];
+    for (sx, sy) in screws {
+        draw_frame_screw(canvas, sx, sy, 4.2);
+    }
 }
 
-fn draw_dc_power_harness(canvas: &mut Canvas, b: BoundingBox, slot_active: &[bool; 7]) {
-    // Isolated PSU sits in the top half of slot 7 (bottom-right bay).
-    let (psu_x, psu_y, psu_w, _) = slot_rect(b.x, b.y, 7);
-    let bus_y = b.y + DECK_PAD_Y + PEDAL_H + PEDAL_ROW_GAP * 0.5;
+/// Recessed Phillips screw head set into the aluminium frame.
+fn draw_frame_screw(canvas: &mut Canvas, cx: f32, cy: f32, r: f32) {
+    let mut head = vg::Path::new();
+    head.circle(cx, cy, r);
+    canvas.fill_path(
+        &head,
+        &vg::Paint::radial_gradient(
+            cx - r * 0.3,
+            cy - r * 0.3,
+            0.0,
+            r * 1.3,
+            vg::Color::rgb(206, 210, 218),
+            vg::Color::rgb(62, 66, 74),
+        ),
+    );
+    let mut rim = vg::Paint::color(vg::Color::rgba(0, 0, 0, 170));
+    rim.set_line_width(0.9);
+    canvas.stroke_path(&head, &rim);
 
-    for (slot, &active) in slot_active.iter().enumerate() {
-        let (sx, sy, sw, _sh) = slot_rect(b.x, b.y, slot);
-        // 9V DC barrel jack sits at the top-center of each pedal.
-        let jack_x = sx + sw * 0.5;
-        let jack_y = sy - 3.0;
-        let psu_port_x = psu_x + 22.0 + slot as f32 * ((psu_w - 44.0) / 6.0);
-        let psu_port_y = psu_y - 2.0;
+    let slot = r * 0.58;
+    let mut cross = vg::Path::new();
+    cross.move_to(cx - slot, cy);
+    cross.line_to(cx + slot, cy);
+    cross.move_to(cx, cy - slot);
+    cross.line_to(cx, cy + slot);
+    let mut sp = vg::Paint::color(vg::Color::rgba(14, 16, 20, 200));
+    sp.set_line_width(1.2);
+    canvas.stroke_path(&cross, &sp);
+}
+
+fn draw_dc_power_harness(
+    canvas: &mut Canvas,
+    b: BoundingBox,
+    layout: &BoardLayout,
+    slot_active: &[bool; 7],
+) {
+    let psu = layout.psu;
+    let bus_y = b.y + layout.row_y[1] - ROW_GAP * 0.5;
+
+    for (pos, &active) in slot_active.iter().enumerate() {
+        let face = layout.pedals[pos];
+        let jack_x = b.x + face.x + face.w * 0.5;
+        let jack_y = b.y + face.y - 3.0;
+        let port_x = b.x + psu.x + 22.0 + pos as f32 * ((psu.w - 44.0) / 6.0);
+        let port_y = b.y + psu.y + 14.0;
 
         let alpha = if active { 215 } else { 115 };
         let wire_col = vg::Color::rgba(20, 22, 26, alpha);
         let stripe_col = vg::Color::rgba(190, 52, 48, if active { 165 } else { 70 });
 
         let mut path = vg::Path::new();
-        if slot < 4 {
-            // Route from PSU top into the center bus, then up through the rail gap to the pedal's
-            // top 9V DC jack.
-            let lane_y = bus_y - 6.0 + (slot as f32 - 1.5) * 2.2;
-            path.move_to(psu_port_x, psu_port_y);
-            path.bezier_to(psu_port_x, lane_y, jack_x + 18.0, lane_y, jack_x, lane_y);
-            path.line_to(jack_x, jack_y - 10.0);
+        let lane_y = bus_y + (pos as f32 - 3.0) * 2.2;
+        path.move_to(port_x, port_y);
+        path.bezier_to(port_x, lane_y, jack_x + 18.0, lane_y, jack_x, lane_y);
+        if pos / 4 == 0 {
+            path.line_to(jack_x, jack_y + 10.0);
             path.line_to(jack_x, jack_y);
         } else {
-            // Bottom row pedals: route cleanly from PSU top along the center bus straight down to
-            // each bottom pedal's top 9V DC jack.
-            let lane_y = bus_y + 3.0 + (slot as f32 - 4.0) * 2.5;
-            path.move_to(psu_port_x, psu_port_y);
-            path.bezier_to(
-                psu_port_x,
-                lane_y - 8.0,
-                jack_x + 14.0,
-                lane_y - 8.0,
-                jack_x,
-                lane_y,
-            );
+            path.line_to(jack_x, jack_y - 10.0);
             path.line_to(jack_x, jack_y);
         }
 
-        // Cable drop shadow.
         let mut sh_paint = vg::Paint::color(vg::Color::rgba(0, 0, 0, 100));
         sh_paint.set_line_width(4.2);
         sh_paint.set_line_cap(vg::LineCap::Round);
         sh_paint.set_line_join(vg::LineJoin::Round);
         canvas.stroke_path(&path, &sh_paint);
 
-        // Main black 9V DC cord.
         let mut wire_paint = vg::Paint::color(wire_col);
         wire_paint.set_line_width(2.6);
         wire_paint.set_line_cap(vg::LineCap::Round);
         wire_paint.set_line_join(vg::LineJoin::Round);
         canvas.stroke_path(&path, &wire_paint);
 
-        // Thin red center-negative polarity stripe highlight.
         let mut stripe_paint = vg::Paint::color(stripe_col);
         stripe_paint.set_line_width(0.8);
         stripe_paint.set_line_cap(vg::LineCap::Round);
@@ -393,25 +509,27 @@ fn draw_dc_power_harness(canvas: &mut Canvas, b: BoundingBox, slot_active: &[boo
     }
 }
 
-fn draw_audio_patch_cables(
+/// Input cable and the short patch loops between adjacent pedals in each row.
+fn draw_short_cables(
     canvas: &mut Canvas,
     b: BoundingBox,
+    layout: &BoardLayout,
+    order: &[usize; 7],
     routing: CableRouting,
     jacket: CableJacket,
 ) {
     let (base_rgb, hi_rgb) = jacket.colors();
-    let jack_y_ratio = 0.34; // Upper-third side jacks (classic stompbox jack height).
 
-    let jack_in = |slot: usize| -> (f32, f32) {
-        let (x, y, _w, h) = slot_rect(b.x, b.y, slot);
-        (x, y + h * jack_y_ratio)
+    let jack_in = |pos: usize| -> (f32, f32) {
+        let r = layout.pedals[pos];
+        (b.x + r.x, b.y + r.y + r.h * jack_y_frac(order[pos]))
     };
-    let jack_out = |slot: usize| -> (f32, f32) {
-        let (x, y, w, h) = slot_rect(b.x, b.y, slot);
-        (x + w, y + h * jack_y_ratio)
+    let jack_out = |pos: usize| -> (f32, f32) {
+        let r = layout.pedals[pos];
+        (b.x + r.x + r.w, b.y + r.y + r.h * jack_y_frac(order[pos]))
     };
 
-    // 1. Input cable from left edge patchbay -> Slot 0 IN.
+    // Input cable from the left patchbay to the first pedal.
     let (in0_x, in0_y) = jack_in(0);
     draw_cable_curve(
         canvas,
@@ -428,26 +546,64 @@ fn draw_audio_patch_cables(
     );
     draw_pancake_plug(canvas, in0_x, in0_y, false);
 
-    // 2. Top row adjacent patch cables: 0->1, 1->2, 2->3.
-    for slot in 0..3 {
-        let (ox, oy) = jack_out(slot);
-        let (ix, iy) = jack_in(slot + 1);
-        draw_adjacent_patch(canvas, ox, oy, ix, iy, routing, base_rgb, hi_rgb);
+    for pos in 0..3 {
+        draw_adjacent_patch(
+            canvas,
+            jack_out(pos).0,
+            jack_out(pos).1,
+            jack_in(pos + 1).0,
+            jack_in(pos + 1).1,
+            routing,
+            base_rgb,
+            hi_rgb,
+        );
     }
+    for pos in 4..6 {
+        draw_adjacent_patch(
+            canvas,
+            jack_out(pos).0,
+            jack_out(pos).1,
+            jack_in(pos + 1).0,
+            jack_in(pos + 1).1,
+            routing,
+            base_rgb,
+            hi_rgb,
+        );
+    }
+}
 
-    // 3. Row transition cable: Slot 3 OUT -> center channel -> Slot 4 IN.
+/// Row-transition and output runs, drawn behind the pedal enclosures like cables tucked under
+/// the board.
+fn draw_long_cables(
+    canvas: &mut Canvas,
+    b: BoundingBox,
+    layout: &BoardLayout,
+    order: &[usize; 7],
+    routing: CableRouting,
+    jacket: CableJacket,
+) {
+    let (base_rgb, hi_rgb) = jacket.colors();
+    let jack_in = |pos: usize| -> (f32, f32) {
+        let r = layout.pedals[pos];
+        (b.x + r.x, b.y + r.y + r.h * jack_y_frac(order[pos]))
+    };
+    let jack_out = |pos: usize| -> (f32, f32) {
+        let r = layout.pedals[pos];
+        (b.x + r.x + r.w, b.y + r.y + r.h * jack_y_frac(order[pos]))
+    };
+
+    // Row transition: position 3 OUT -> centre channel -> position 4 IN.
     let (o3x, o3y) = jack_out(3);
     let (i4x, i4y) = jack_in(4);
-    let mid_y = b.y + DECK_PAD_Y + PEDAL_H + PEDAL_ROW_GAP * 0.5;
+    let mid_y = b.y + layout.row_y[1] - ROW_GAP * 0.5;
     draw_pancake_plug(canvas, o3x, o3y, true);
     draw_pancake_plug(canvas, i4x, i4y, false);
     {
         let mut p = vg::Path::new();
         match routing {
             CableRouting::Tidy => {
-                // Tight touring route tucked along the right rail and through the center channel.
-                let rx = o3x + 20.0;
-                let lx = i4x - 20.0;
+                let rx = o3x + 16.0;
+                let lx = i4x - 16.0;
                 p.move_to(o3x + 9.0, o3y);
                 p.bezier_to(rx, o3y, rx, o3y + 20.0, rx, mid_y - 10.0);
                 p.bezier_to(rx, mid_y, rx - 14.0, mid_y, rx - 30.0, mid_y);
@@ -456,9 +612,8 @@ fn draw_audio_patch_cables(
                 p.bezier_to(lx, i4y, lx + 8.0, i4y, i4x - 9.0, i4y);
             }
             CableRouting::Studio => {
-                // Smooth sweeping studio cable arcing through the center channel.
-                let rx = o3x + 26.0;
-                let lx = i4x - 26.0;
+                let rx = o3x + 22.0;
+                let lx = i4x - 22.0;
                 p.move_to(o3x + 9.0, o3y);
                 p.bezier_to(
                     rx + 8.0,
@@ -476,22 +631,15 @@ fn draw_audio_patch_cables(
         stroke_styled_cable(canvas, &p, base_rgb, hi_rgb);
     }
 
-    // 4. Bottom row adjacent patch cables: 4->5, 5->6.
-    for slot in 4..6 {
-        let (ox, oy) = jack_out(slot);
-        let (ix, iy) = jack_in(slot + 1);
-        draw_adjacent_patch(canvas, ox, oy, ix, iy, routing, base_rgb, hi_rgb);
-    }
-
-    // 5. Output cable: Slot 6 OUT -> routed neatly around bay 8 to right edge Output Patchbay.
+    // Output cable from the last pedal around the bottom edge to the right patchbay.
     let (o6x, o6y) = jack_out(6);
     draw_pancake_plug(canvas, o6x, o6y, true);
-    let out_y = b.y + DECK_PAD_Y + PEDAL_H + PEDAL_ROW_GAP + 146.0;
     let out_x = b.x + b.w - 8.0;
+    let out_y = b.y + layout.row_y[1] + layout.row_h[1] * 0.55;
     {
         let mut p = vg::Path::new();
-        let drop_x = o6x + 24.0;
-        let under_y = b.y + b.h - 10.0;
+        let drop_x = o6x + 22.0;
+        let under_y = b.y + b.h - 12.0;
         p.move_to(o6x + 9.0, o6y);
         p.bezier_to(drop_x, o6y, drop_x, o6y + 24.0, drop_x, under_y - 16.0);
         p.bezier_to(
@@ -532,18 +680,18 @@ fn draw_adjacent_patch(
     let x0 = ox + 9.0;
     let x1 = ix - 9.0;
     let sag = match routing {
-        CableRouting::Tidy => 14.0,
-        CableRouting::Studio => 42.0,
+        CableRouting::Tidy => 40.0,
+        CableRouting::Studio => 56.0,
         CableRouting::Off => 0.0,
     };
     draw_cable_curve(
         canvas,
         x0,
         oy,
-        x0 + 8.0,
-        oy + sag,
-        x1 - 8.0,
-        iy + sag,
+        x0 + 14.0,
+        oy - sag,
+        x1 - 14.0,
+        iy - sag,
         x1,
         iy,
         base_rgb,
@@ -572,28 +720,24 @@ fn draw_cable_curve(
 }
 
 fn stroke_styled_cable(canvas: &mut Canvas, path: &vg::Path, base_rgb: [u8; 3], hi_rgb: [u8; 3]) {
-    // Soft shadow under the cable.
     let mut shadow = vg::Paint::color(vg::Color::rgba(0, 0, 0, 145));
     shadow.set_line_width(8.0);
     shadow.set_line_cap(vg::LineCap::Round);
     shadow.set_line_join(vg::LineJoin::Round);
     canvas.stroke_path(path, &shadow);
 
-    // Outer dark jacket border.
     let mut outer = vg::Paint::color(vg::Color::rgb(12, 13, 16));
     outer.set_line_width(6.2);
     outer.set_line_cap(vg::LineCap::Round);
     outer.set_line_join(vg::LineJoin::Round);
     canvas.stroke_path(path, &outer);
 
-    // Primary colored jacket.
     let mut body = vg::Paint::color(vg::Color::rgb(base_rgb[0], base_rgb[1], base_rgb[2]));
     body.set_line_width(4.6);
     body.set_line_cap(vg::LineCap::Round);
     body.set_line_join(vg::LineJoin::Round);
     canvas.stroke_path(path, &body);
 
-    // Specular / woven highlight ridge.
     let mut hi = vg::Paint::color(vg::Color::rgba(hi_rgb[0], hi_rgb[1], hi_rgb[2], 150));
     hi.set_line_width(1.6);
     hi.set_line_cap(vg::LineCap::Round);
@@ -605,13 +749,11 @@ fn stroke_styled_cable(canvas: &mut Canvas, path: &vg::Path, base_rgb: [u8; 3], 
 fn draw_pancake_plug(canvas: &mut Canvas, edge_x: f32, y: f32, right_side: bool) {
     let dir = if right_side { 1.0 } else { -1.0 };
 
-    // Hex jack nut protruding from enclosure wall.
     let nut_x = if right_side { edge_x } else { edge_x - 4.0 };
     let mut nut = vg::Path::new();
     nut.rounded_rect(nut_x, y - 6.0, 4.0, 12.0, 1.0);
     canvas.fill_path(&nut, &vg::Paint::color(vg::Color::rgb(180, 184, 194)));
 
-    // Flat chrome pancake plug body.
     let body_x = if right_side {
         edge_x + 3.5
     } else {
@@ -634,18 +776,29 @@ fn draw_pancake_plug(canvas: &mut Canvas, edge_x: f32, y: f32, right_side: bool)
     rim.set_line_width(1.0);
     canvas.stroke_path(&plug, &rim);
 
-    // Strain-relief rubber boot.
     let boot_x = edge_x + dir * 10.0;
     let mut boot = vg::Path::new();
     boot.circle(boot_x, y, 3.2);
     canvas.fill_path(&boot, &vg::Paint::color(vg::Color::rgb(26, 28, 34)));
 }
 
-fn draw_slot_highlight(canvas: &mut Canvas, b: BoundingBox, slot: usize, is_target: bool) {
-    let (sx, sy, sw, sh) = slot_rect(b.x, b.y, slot);
-    let pad = 6.0;
+fn draw_slot_highlight(
+    canvas: &mut Canvas,
+    b: BoundingBox,
+    layout: &BoardLayout,
+    pos: usize,
+    is_target: bool,
+) {
+    let r = layout.pedals[pos];
+    let pad = 5.0;
     let mut frame = vg::Path::new();
-    frame.rounded_rect(sx - pad, sy - pad, sw + pad * 2.0, sh + pad * 2.0, 14.0);
+    frame.rounded_rect(
+        b.x + r.x - pad,
+        b.y + r.y - pad,
+        r.w + pad * 2.0,
+        r.h + pad * 2.0,
+        12.0,
+    );
     if is_target {
         canvas.fill_path(&frame, &vg::Paint::color(vg::Color::rgba(255, 178, 64, 34)));
         let mut stroke = vg::Paint::color(vg::Color::rgba(255, 190, 76, 235));
@@ -924,21 +1077,118 @@ impl View for JackSocket {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ogs_core::board::index_to_order7;
+
+    fn overlaps(a: Rect, b: Rect) -> bool {
+        a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+    }
 
     #[test]
-    fn slot_at_point_maps_every_pedal_slot_and_clamps_bay8() {
-        for slot in 0..7 {
-            let (sx, sy, sw, sh) = slot_rect(100.0, 50.0, slot);
-            let hit = slot_at_point(100.0, 50.0, DECK_W, DECK_H, sx + sw * 0.5, sy + sh * 0.5);
-            assert_eq!(hit, Some(slot), "center of slot {slot} should hit itself");
+    fn layout_uses_real_relative_sizes() {
+        let order = index_to_order7(0);
+        let layout = compute_layout(&order);
+        // The CE-1 is a large landscape console; the compacts are roughly half its width.
+        let ce1 = (0..7)
+            .find(|&pos| order[pos] == 2)
+            .map(|pos| layout.pedals[pos])
+            .unwrap();
+        let boss = (0..7)
+            .find(|&pos| order[pos] == 1)
+            .map(|pos| layout.pedals[pos])
+            .unwrap();
+        assert!(ce1.w > boss.w * 3.0);
+        assert!(ce1.h > boss.h);
+    }
+
+    #[test]
+    fn every_pedal_center_hits_its_own_position() {
+        let order = index_to_order7(0);
+        let layout = compute_layout(&order);
+        for pos in 0..7 {
+            let r = layout.pedals[pos];
+            let (cx, cy) = r.center();
+            assert_eq!(pedal_at_point(&layout, cx, cy), Some(pos));
         }
-        // Bay 8 (PSU/MIDI) clamps to slot 6.
-        let (sx, sy, sw, sh) = slot_rect(100.0, 50.0, 7);
-        assert_eq!(
-            slot_at_point(100.0, 50.0, DECK_W, DECK_H, sx + sw * 0.5, sy + sh * 0.5),
-            Some(6)
+        // Outside the deck returns None.
+        assert_eq!(pedal_at_point(&layout, -10.0, -10.0), None);
+    }
+
+    #[test]
+    fn deck_constants_cover_every_real_row() {
+        let mut widths: Vec<f32> = PEDALS.iter().map(|p| p.width_mm).collect();
+        widths.sort_by(|a, b| b.partial_cmp(a).unwrap());
+        let widest = widths[..4].iter().sum::<f32>() + 3.0 * PEDAL_GAP_MM;
+        assert!(
+            widest <= MAX_ROW_MM + 0.01,
+            "MAX_ROW_MM={MAX_ROW_MM} < widest real row {widest}"
         );
-        // Outside deck returns None.
-        assert_eq!(slot_at_point(100.0, 50.0, DECK_W, DECK_H, 10.0, 10.0), None);
+        assert!(
+            MAX_ROW_MM - widest < 1.0,
+            "MAX_ROW_MM should be the tight real maximum"
+        );
+
+        let mut depths: Vec<f32> = PEDALS.iter().map(|p| p.depth_mm).collect();
+        depths.sort_by(|a, b| b.partial_cmp(a).unwrap());
+        let real_rows = depths[0] + depths[1];
+        let deck_rows = (DECK_H - DECK_PAD_Y * 2.0 - 2.0 * STRIP_H - ROW_GAP) / PX_PER_MM;
+        assert!(
+            (deck_rows - real_rows).abs() < 0.01,
+            "DECK_H rows {deck_rows} mm do not match the two deepest pedals {real_rows} mm"
+        );
+    }
+
+    #[test]
+    fn every_chain_order_fits_and_never_overlaps() {
+        for index in 0..5040 {
+            let order = index_to_order7(index);
+            let layout = compute_layout(&order);
+            for (pos, r) in layout.pedals.iter().enumerate() {
+                assert!(
+                    r.x >= 0.0 && r.y >= 0.0,
+                    "pedal {pos} starts outside the deck for order {index}"
+                );
+                assert!(
+                    r.x + r.w <= DECK_W + 0.01 && r.y + r.h <= DECK_H + 0.01,
+                    "pedal {pos} overflows the deck for order {index}"
+                );
+            }
+            let psu = layout.psu;
+            assert!(
+                psu.x >= 0.0
+                    && psu.y >= 0.0
+                    && psu.x + psu.w <= DECK_W + 0.01
+                    && psu.y + psu.h <= DECK_H + 0.01,
+                "PSU overflows the deck for order {index}"
+            );
+            for i in 0..7 {
+                for j in (i + 1)..7 {
+                    assert!(
+                        !overlaps(layout.pedals[i], layout.pedals[j]),
+                        "pedals {i} and {j} overlap for order {index}"
+                    );
+                }
+                assert!(
+                    !overlaps(layout.pedals[i], psu),
+                    "pedal {i} overlaps the PSU for order {index}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scaled_hit_testing_works_for_a_reordered_chain() {
+        let order = [2usize, 0, 1, 3, 4, 5, 6];
+        let layout = compute_layout(&order);
+        let bounds = (37.0, 11.0, 900.0, 640.0);
+        for (pos, r) in layout.pedals.iter().enumerate() {
+            let (cx, cy) = r.center();
+            let px = bounds.0 + cx / DECK_W * bounds.2;
+            let py = bounds.1 + cy / DECK_H * bounds.3;
+            assert_eq!(
+                pedal_at_scaled_point(bounds, px, py, &order),
+                Some(pos),
+                "scaled center of position {pos} did not hit itself"
+            );
+        }
     }
 }

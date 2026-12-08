@@ -3,12 +3,15 @@
 /// Physical enclosure silhouette of a stompbox.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EnclosureStyle {
-    /// Classic green overdrive enclosure (TS-808/TS9 silhouette): beveled cast body, dark mid band,
-    /// wide rectangular rubber stomp pad.
+    /// Classic green overdrive enclosure (TS-808/TS9 silhouette): stepped cast body and a large
+    /// square chrome stomp switch.
     TubeOverdrive,
-    /// Classic Japanese compact stompbox (DS-1 / DD-3 / DM-2 silhouette): stepped upper control
+    /// Classic Japanese compact stompbox (DS-1 / DM-2 silhouette): stepped upper control
     /// deck, side jack nuts, hinged black rubber treadle pad with bottom thumbscrew.
     BossCompact,
+    /// Classic Boss compact with a raised black control panel (DD-3): black inset deck,
+    /// silver body and the full-width hinged treadle.
+    BossCompactPanel,
     /// Vintage wide-bevel chorus/vibrato enclosure (CE-1 inspired): brushed metallic faceplate
     /// with classic pinstripes and heavy-duty recessed stomp pad.
     VintageChorus,
@@ -23,26 +26,26 @@ pub enum EnclosureStyle {
 /// Physical knob style matched to each pedal's hardware inspiration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KnobStyle {
-    /// Black fluted plastic knob with white pointer bar (TS-808/TS9).
+    /// Black fluted plastic knob with a white pointer bar and printed level dots (TS-808/TS9).
     FlutedBlack,
-    /// Classic compact black skirted knob with coloured metallic top cap (DS-1 / DD-3 / DM-2).
+    /// Classic Boss knob: black ribbed skirt under a polished metal cap (DS-1 / DM-2).
     BossCap([u8; 3]),
-    /// Vintage black skirted knob with brushed silver aluminum top disc (CE-1).
+    /// Vintage black skirted knob with a brushed silver aluminium top disc (CE-1).
     SilverSkirt,
-    /// Tall ribbed black fluted knob with rubber grip ring and bold white stripe (Phase 90).
+    /// Large ribbed black knob with a white pointer line (MXR Phase 90).
     MxrFluted,
-    /// Machined dark anodized aluminum knob with chamfered rim and amber pointer (Cab Sim / I/O).
+    /// Machined dark anodized aluminium knob with a chamfered rim and amber pointer (Cab Sim / I/O).
     MachinedAluminum,
 }
 
 /// Physical footswitch style matched to each pedal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FootswitchStyle {
-    /// Wide rectangular ribbed dark rubber stomp pad in a brushed metal frame (TS-808/TS9).
+    /// Large square chrome stomp switch in a cast metal bezel (TS-808/TS9).
     RectangularPad,
-    /// Full-width hinged black rubber treadle with horizontal grip bars and bottom thumbscrew.
+    /// Full-width hinged black rubber treadle with grip bars and a bottom thumbscrew (Boss).
     BossTreadle,
-    /// Recessed vintage rubber stomp pad with brushed aluminum bezel (CE-1).
+    /// Heavy round chrome console switch with a wide collar (CE-1).
     VintagePad,
     /// Bare chrome 3PDT stomp switch with hex nut and flat washer (Phase 90 / Cab Sim).
     Chrome3Pdt,
@@ -121,8 +124,8 @@ pub struct Palette {
     pub bottom: [u8; 3],
     /// Colour of the LED glow and active accents.
     pub accent: [u8; 3],
-    /// CSS class that selects the engraving colours.
-    pub class: &'static str,
+    /// Silkscreen print colour of the face lettering.
+    pub print: [u8; 3],
 }
 
 /// Static description of one pedal as shown in the editor.
@@ -138,11 +141,19 @@ pub struct PedalSpec {
     pub stamp: &'static str,
     /// Typical 9V DC current draw in milliamps (for the isolated power supply readout).
     pub current_ma: u16,
+    /// Real enclosure width in millimetres (left-to-right across the board).
+    pub width_mm: f32,
+    /// Real enclosure depth in millimetres (the face height seen from above).
+    pub depth_mm: f32,
     pub enclosure: EnclosureStyle,
     pub knob: KnobStyle,
     pub footswitch: FootswitchStyle,
     pub palette: Palette,
 }
+
+/// Logical pixels per millimetre on the pedalboard. All pedals share this scale so their
+/// relative sizes match the real hardware.
+pub const PX_PER_MM: f32 = 1.72;
 
 /// English description shown for the cabinet pedal; the UI translates it.
 pub const CAB_DESCRIPTION: &str = "IR loader / cab pedal";
@@ -155,14 +166,16 @@ pub const PEDALS: [PedalSpec; 7] = [
         inspired: "Ibanez TS-808/TS9",
         stamp: "OVERDRIVE",
         current_ma: 10,
+        width_mm: 70.0,
+        depth_mm: 125.0,
         enclosure: EnclosureStyle::TubeOverdrive,
         knob: KnobStyle::FlutedBlack,
         footswitch: FootswitchStyle::RectangularPad,
         palette: Palette {
-            top: [44, 174, 96],
-            bottom: [20, 118, 56],
-            accent: [255, 62, 50],
-            class: "ink-light",
+            top: [82, 196, 126],
+            bottom: [42, 158, 96],
+            accent: [255, 48, 42],
+            print: [244, 248, 244],
         },
     },
     // 1: Amber Distortion (inspired by Boss DS-1)
@@ -172,14 +185,16 @@ pub const PEDALS: [PedalSpec; 7] = [
         inspired: "Boss DS-1",
         stamp: "DISTORTION",
         current_ma: 15,
+        width_mm: 73.0,
+        depth_mm: 129.0,
         enclosure: EnclosureStyle::BossCompact,
-        knob: KnobStyle::BossCap([246, 126, 22]),
+        knob: KnobStyle::BossCap([232, 236, 242]),
         footswitch: FootswitchStyle::BossTreadle,
         palette: Palette {
-            top: [248, 126, 22],
-            bottom: [204, 82, 8],
-            accent: [255, 52, 44],
-            class: "ink-dark",
+            top: [244, 132, 44],
+            bottom: [206, 94, 18],
+            accent: [255, 48, 40],
+            print: [26, 18, 10],
         },
     },
     // 2: Blue Chorus/Vibrato (inspired by Boss CE-1)
@@ -189,14 +204,16 @@ pub const PEDALS: [PedalSpec; 7] = [
         inspired: "Boss CE-1",
         stamp: "CHORUS ENSEMBLE",
         current_ma: 45,
+        width_mm: 260.0,
+        depth_mm: 180.0,
         enclosure: EnclosureStyle::VintageChorus,
         knob: KnobStyle::SilverSkirt,
         footswitch: FootswitchStyle::VintagePad,
         palette: Palette {
-            top: [60, 112, 192],
-            bottom: [26, 58, 122],
+            top: [84, 80, 78],
+            bottom: [44, 42, 40],
             accent: [255, 72, 58],
-            class: "ink-light",
+            print: [236, 120, 58],
         },
     },
     // 3: 90 Phase (inspired by MXR Phase 90)
@@ -206,14 +223,16 @@ pub const PEDALS: [PedalSpec; 7] = [
         inspired: "MXR Phase 90",
         stamp: "phase 90",
         current_ma: 8,
+        width_mm: 64.0,
+        depth_mm: 114.0,
         enclosure: EnclosureStyle::MxrCompact,
         knob: KnobStyle::MxrFluted,
         footswitch: FootswitchStyle::Chrome3Pdt,
         palette: Palette {
-            top: [248, 108, 24],
-            bottom: [210, 72, 12],
-            accent: [255, 50, 42],
-            class: "ink-dark",
+            top: [240, 126, 36],
+            bottom: [202, 90, 14],
+            accent: [255, 46, 38],
+            print: [26, 18, 10],
         },
     },
     // 4: Digital Delay 3 (inspired by Boss DD-3)
@@ -223,14 +242,16 @@ pub const PEDALS: [PedalSpec; 7] = [
         inspired: "Boss DD-3",
         stamp: "DIGITAL DELAY",
         current_ma: 75,
-        enclosure: EnclosureStyle::BossCompact,
-        knob: KnobStyle::BossCap([194, 202, 214]),
+        width_mm: 73.0,
+        depth_mm: 129.0,
+        enclosure: EnclosureStyle::BossCompactPanel,
+        knob: KnobStyle::BossCap([54, 176, 190]),
         footswitch: FootswitchStyle::BossTreadle,
         palette: Palette {
-            top: [242, 239, 228],
-            bottom: [204, 200, 186],
+            top: [230, 228, 220],
+            bottom: [198, 195, 186],
             accent: [255, 52, 46],
-            class: "ink-dark",
+            print: [42, 146, 196],
         },
     },
     // 5: Analog Delay 2 (inspired by Boss DM-2)
@@ -240,14 +261,16 @@ pub const PEDALS: [PedalSpec; 7] = [
         inspired: "Boss DM-2",
         stamp: "ANALOG DELAY",
         current_ma: 35,
+        width_mm: 73.0,
+        depth_mm: 129.0,
         enclosure: EnclosureStyle::BossCompact,
-        knob: KnobStyle::BossCap([228, 224, 216]),
+        knob: KnobStyle::BossCap([226, 228, 232]),
         footswitch: FootswitchStyle::BossTreadle,
         palette: Palette {
-            top: [176, 34, 66],
-            bottom: [116, 16, 40],
+            top: [196, 58, 98],
+            bottom: [148, 32, 72],
             accent: [255, 58, 50],
-            class: "ink-light",
+            print: [26, 14, 18],
         },
     },
     // 6: Cab Sim (pro IR loader / cab pedal)
@@ -257,6 +280,8 @@ pub const PEDALS: [PedalSpec; 7] = [
         inspired: CAB_DESCRIPTION,
         stamp: "CAB SIM",
         current_ma: 250,
+        width_mm: 94.0,
+        depth_mm: 120.0,
         enclosure: EnclosureStyle::BoutiqueCab,
         knob: KnobStyle::MachinedAluminum,
         footswitch: FootswitchStyle::Chrome3Pdt,
@@ -264,7 +289,7 @@ pub const PEDALS: [PedalSpec; 7] = [
             top: [48, 52, 60],
             bottom: [24, 26, 32],
             accent: [255, 166, 62],
-            class: "ink-light",
+            print: [232, 214, 182],
         },
     },
 ];
