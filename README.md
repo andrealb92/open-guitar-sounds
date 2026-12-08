@@ -30,7 +30,9 @@ The UI can display generic names, inspired-by names, or both. No manufacturer lo
 - UI localization: English (default), Portuguese (Brazil) and Spanish, selectable in the editor. Fixed
   UI chrome is localized; these strings intentionally stay English: the `On`, `Vibrato` and `Hold`
   toggle labels, the `MIDI <` / `MIDI >` navigation labels, the Name Mode values (`Generic`,
-  `Inspired`, `Both`) and the native file-dialog filter (`Open Guitar Sounds Board`).
+  `Inspired`, `Both`), the native file-dialog filter (`Open Guitar Sounds Board`) and the pedal
+  faceplate silkscreen (`CHECK`, `OUTPUT`, `INPUT`, `REPEAT RATE`, `NORMAL/EFFECT`,
+  `VIBRATO/CHORUS`, `HOLD`), which reproduces the original hardware print.
 - Input and output gain with peak/RMS meters. Peak meters release by time (to 1/e in about 300 ms),
   so the fall time does not depend on the host block size; resetting the plugin clears the meters.
 - Preset save/load in the portable `*.ogsboard` format, shared between the standalone app and the plugin.

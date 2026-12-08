@@ -180,136 +180,10 @@ label {
 
 /* ---- Pedals ------------------------------------------------------------------------------- */
 
-.pedal-title {
-    font-size: 12;
-    font-weight: bold;
-}
-
-.pedal-sub {
-    font-size: 8;
-}
-
-.pedal-index {
-    font-size: 9;
-    font-weight: bold;
-}
-
-.ink-light label {
-    color: #f6f7fb;
-}
-
-.ink-dark label {
-    color: #1b1407;
-}
-
-.ink-light .dim-text {
-    color: #d8dce8;
-}
-
-.ink-dark .dim-text {
-    color: #3b2d12;
-}
-
-.knob-label {
-    font-size: 9;
-    font-weight: bold;
-}
-
-.check-label {
-    font-size: 7.5;
-    font-weight: bold;
-}
-
-.knob-value {
-    font-size: 9;
-}
-
+/* Debossed model text on a moulded rubber treadle. */
 .treadle-stamp {
     font-size: 10;
     font-weight: bold;
-    color: #d4d8e2;
-}
-
-.band-stamp {
-    font-size: 11;
-    font-weight: bold;
-    color: #e9f5ec;
-}
-
-.mxr-stamp {
-    font-size: 11;
-    font-weight: bold;
-}
-
-.move-btn {
-    width: 16px;
-    height: 18px;
-    background-color: rgba(0, 0, 0, 0.18);
-    border-radius: 4px;
-    child-left: 1s;
-    child-right: 1s;
-    child-top: 1s;
-    child-bottom: 1s;
-}
-
-.move-btn:hover {
-    background-color: rgba(0, 0, 0, 0.40);
-}
-
-.move-btn label {
-    font-size: 12;
-    color: #ffffff;
-}
-
-.ink-dark .move-btn label {
-    color: #1b1407;
-}
-
-.pill {
-    height: 20px;
-    width: 68px;
-    background-color: rgba(0, 0, 0, 0.28);
-    border-radius: 10px;
-    border-width: 1px;
-    border-color: rgba(255, 255, 255, 0.22);
-    child-left: 1s;
-    child-right: 1s;
-    child-top: 1s;
-    child-bottom: 1s;
-}
-
-.pill label {
-    font-size: 9;
-    font-weight: bold;
-}
-
-.pill:checked {
-    background-color: rgba(255, 255, 255, 0.92);
-}
-
-.ink-light .pill label {
-    color: #f6f7fb;
-}
-
-.ink-light .pill:checked label {
-    color: #14161b;
-}
-
-.ink-dark .pill label {
-    color: #1b1407;
-}
-
-.ink-dark .pill {
-    background-color: rgba(0, 0, 0, 0.22);
-    border-color: rgba(0, 0, 0, 0.35);
-}
-
-.ink-dark .pill:checked {
-    background-color: rgba(20, 22, 27, 0.92);
-}
-
-.ink-dark .pill:checked label {
-    color: #fff7e0;
 }
 
 /* ---- I/O Patchbays ------------------------------------------------------------------------ */
@@ -480,4 +354,244 @@ resize-handle {
 resize-handle:hover,
 resize-handle:active {
     color: #ffb13d;
+}
+
+/* ---- Pedal face silkscreen (hardware-authentic print) -------------------------------------- */
+
+.face-title {
+    font-weight: bold;
+}
+
+/* Pedal type scales, chosen from the real enclosure size. */
+.size-ce .face-title {
+    font-size: 24;
+}
+
+.size-boss .face-title {
+    font-size: 12;
+}
+
+.size-ts .face-title {
+    font-size: 8;
+}
+
+.size-ph .face-title {
+    font-size: 10;
+}
+
+.size-cab .face-title {
+    font-size: 11;
+}
+
+.size-ce .face-sub {
+    font-size: 9;
+}
+
+.size-ce .face-print {
+    font-size: 9;
+}
+
+.size-ce .face-check {
+    font-size: 8;
+}
+
+.size-ce .face-vert {
+    font-size: 8;
+}
+
+.size-ce .face-stamp {
+    font-size: 10;
+}
+
+.size-ce .face-switch {
+    font-size: 7;
+}
+
+.size-boss .face-sub {
+    font-size: 5.5;
+}
+
+.size-boss .face-print {
+    font-size: 6.5;
+}
+
+.size-boss .face-check {
+    font-size: 6;
+}
+
+.size-boss .face-vert {
+    font-size: 6;
+}
+
+.size-boss .face-stamp {
+    font-size: 8;
+}
+
+.size-ts .face-sub {
+    font-size: 4.5;
+}
+
+.size-ts .face-print {
+    font-size: 6;
+}
+
+.size-ts .face-vert {
+    font-size: 5.5;
+}
+
+.size-ts .face-stamp {
+    font-size: 7;
+}
+
+.size-ph .face-sub {
+    font-size: 6;
+}
+
+.size-ph .face-print {
+    font-size: 6.5;
+}
+
+.size-ph .face-vert {
+    font-size: 5.5;
+}
+
+.size-cab .face-sub {
+    font-size: 6;
+}
+
+.size-cab .face-print {
+    font-size: 6.5;
+}
+
+.face-sub {
+    font-size: 8;
+}
+
+.face-print {
+    font-size: 7.5;
+    font-weight: bold;
+}
+
+.face-check {
+    font-size: 7;
+    font-weight: bold;
+}
+
+.face-vert {
+    font-size: 6.5;
+    font-weight: bold;
+}
+
+.face-stamp {
+    font-size: 8;
+    font-weight: bold;
+}
+
+.face-switch {
+    font-size: 5.5;
+    font-weight: bold;
+}
+
+/* Editor strip above each enclosure. */
+.strip-index {
+    font-size: 8;
+    font-weight: bold;
+    color: #8a90a2;
+}
+
+.strip-btn {
+    width: 14px;
+    height: 14px;
+    background-color: rgba(255, 255, 255, 0.06);
+    border-radius: 4px;
+    child-left: 1s;
+    child-right: 1s;
+    child-top: 1s;
+    child-bottom: 1s;
+}
+
+.strip-btn label {
+    font-size: 10;
+    font-weight: bold;
+    color: #b9bfd0;
+}
+
+.strip-btn:hover {
+    background-color: rgba(255, 255, 255, 0.18);
+}
+
+/* Small panel-mounted toggle (DD-3 HOLD). */
+.panel-switch {
+    background-color: #0d0e10;
+    border-color: #3a3c42;
+    border-width: 1px;
+    border-radius: 2px;
+    child-left: 1s;
+    child-right: 1s;
+    child-top: 1s;
+    child-bottom: 1s;
+}
+
+.panel-switch label {
+    font-size: 6;
+    font-weight: bold;
+    color: #d7d9de;
+}
+
+.panel-switch:checked {
+    background-color: #1c2a22;
+    border-color: #3ecf86;
+}
+
+.panel-switch:checked label {
+    color: #9ff7c4;
+}
+
+/* Print colours. Declared last so they win over the generic ink rules. */
+.print-white {
+    color: #f4f8f4;
+}
+
+.print-white-soft {
+    color: rgba(244, 248, 244, 0.72);
+}
+
+.print-black {
+    color: #1b1408;
+}
+
+.print-black-soft {
+    color: rgba(27, 20, 8, 0.72);
+}
+
+.print-blue {
+    color: #2a92c4;
+}
+
+.print-blue-soft {
+    color: rgba(42, 146, 196, 0.78);
+}
+
+.print-orange {
+    color: #ec7840;
+}
+
+.print-orange-soft {
+    color: rgba(236, 120, 64, 0.80);
+}
+
+.print-cream {
+    color: #e8d6b4;
+}
+
+.print-cream-soft {
+    color: rgba(232, 214, 180, 0.70);
+}
+
+.print-panel {
+    color: #eef0f2;
+}
+
+.print-treadle {
+    color: #55585f;
 }

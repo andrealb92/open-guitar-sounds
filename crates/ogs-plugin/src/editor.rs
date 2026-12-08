@@ -14,16 +14,16 @@ use crate::platform_window;
 use crate::test_signal::{spawn_wav_decode, Source, WavClip, WavLoadResult, PATTERNS};
 use crate::ui;
 use crate::ui::board_canvas::{
-    slot_at_scaled_point, DeckVisualState, JackSocket, PedalboardDeck, PowerSupplyPlate,
-    PsuVisualState, DECK_H, DECK_PAD_X, DECK_PAD_Y, DECK_W, PEDAL_COL_GAP, PEDAL_H, PEDAL_ROW_GAP,
-    PEDAL_W,
+    compute_layout, pedal_at_scaled_point, BoardLayout, DeckVisualState, JackSocket,
+    PatchCableOverlay, PedalboardDeck, PowerSupplyPlate, PsuVisualState, Rect, DECK_H, DECK_W,
+    STRIP_H,
 };
 use crate::ui::theme::{
-    CableJacket, CableRouting, FootswitchStyle, KnobStyle, CAB_DESCRIPTION, IO_ACCENT, PEDALS,
-    PSU_MAX_MA,
+    CableJacket, CableRouting, FootswitchStyle, KnobStyle, PedalSpec, CAB_DESCRIPTION, IO_ACCENT,
+    PEDALS, PSU_MAX_MA, PX_PER_MM,
 };
 use crate::ui::widgets::{
-    meter_fraction, Backdrop, Dim, DragGrip, Footswitch, Knob, Led, LevelMeter, Logo, Plate,
+    meter_fraction, Backdrop, DragGrip, Footswitch, Knob, Led, LevelMeter, Logo, Plate,
     METER_MIN_DB,
 };
 use crate::SharedState;
@@ -293,13 +293,16 @@ impl Model for Data {
             UiMsg::UpdateDragCursor(x, y) => {
                 if self.dragging_from.is_some() {
                     let bounds = *self.deck_bounds.lock();
-                    self.drag_hover_slot = slot_at_scaled_point(bounds, *x, *y);
+                    let order = index_to_order7(self.params.chain_order.value());
+                    self.drag_hover_slot = pedal_at_scaled_point(bounds, *x, *y, &order);
                 }
             }
             UiMsg::EndDragPedal(x, y) => {
                 if let Some(from) = self.dragging_from.take() {
                     let bounds = *self.deck_bounds.lock();
-                    let target = slot_at_scaled_point(bounds, *x, *y).or(self.drag_hover_slot);
+                    let order = index_to_order7(self.params.chain_order.value());
+                    let target =
+                        pedal_at_scaled_point(bounds, *x, *y, &order).or(self.drag_hover_slot);
                     self.drag_hover_slot = None;
                     if let Some(to) = target {
                         if to != from {
@@ -1482,13 +1485,30 @@ fn pedalboard_deck(
     mode: NameMode,
     deck_bounds: Arc<Mutex<(f32, f32, f32, f32)>>,
 ) {
-    let deck_lens = Data::root.map(|d| DeckVisualState {
-        cable_routing: d.cable_routing,
-        cable_jacket: d.cable_jacket,
-        show_dc_cables: d.show_dc_cables,
-        dragging_from: d.dragging_from,
-        drag_hover_slot: d.drag_hover_slot,
-        slot_active: slot_active_flags(&d.params),
+    let deck_lens = Data::root.map(|d| {
+        let order = index_to_order7(d.params.chain_order.value());
+        DeckVisualState {
+            cable_routing: d.cable_routing,
+            cable_jacket: d.cable_jacket,
+            show_dc_cables: d.show_dc_cables,
+            dragging_from: d.dragging_from,
+            drag_hover_slot: d.drag_hover_slot,
+            slot_active: slot_active_flags(&d.params),
+            order,
+        }
+    });
+
+    let overlay_lens = Data::root.map(|d| {
+        let order = index_to_order7(d.params.chain_order.value());
+        DeckVisualState {
+            cable_routing: d.cable_routing,
+            cable_jacket: d.cable_jacket,
+            show_dc_cables: d.show_dc_cables,
+            dragging_from: d.dragging_from,
+            drag_hover_slot: d.drag_hover_slot,
+            slot_active: slot_active_flags(&d.params),
+            order,
+        }
     });
 
     ZStack::new(cx, |cx| {
@@ -1499,43 +1519,52 @@ fn pedalboard_deck(
             Data::params.map(|p| p.chain_order.value()),
             move |cx, order| {
                 let order = index_to_order7(order.get(cx));
-                VStack::new(cx, |cx| {
-                    HStack::new(cx, |cx| {
-                        for (pos, &idx) in order.iter().enumerate().take(4) {
-                            pedal(cx, lang, mode, idx, pos);
-                        }
-                    })
-                    .col_between(Pixels(PEDAL_COL_GAP))
-                    .height(Pixels(PEDAL_H));
-
-                    HStack::new(cx, |cx| {
-                        for (pos, &idx) in order.iter().enumerate().skip(4) {
-                            pedal(cx, lang, mode, idx, pos);
-                        }
-                        bay8_psu_and_midi(cx, lang);
-                    })
-                    .col_between(Pixels(PEDAL_COL_GAP))
-                    .height(Pixels(PEDAL_H));
+                let layout = compute_layout(&order);
+                ZStack::new(cx, |cx| {
+                    for (pos, &idx) in order.iter().enumerate() {
+                        let face = layout.pedals[pos];
+                        pedal(cx, lang, mode, idx, pos, face);
+                    }
+                    power_column(cx, lang, &layout);
                 })
-                .row_between(Pixels(PEDAL_ROW_GAP))
-                .child_left(Pixels(DECK_PAD_X))
-                .child_right(Pixels(DECK_PAD_X))
-                .child_top(Pixels(DECK_PAD_Y))
-                .child_bottom(Pixels(DECK_PAD_Y))
-                .position_type(PositionType::SelfDirected);
+                .position_type(PositionType::SelfDirected)
+                .left(Pixels(0.0))
+                .top(Pixels(0.0))
+                .width(Pixels(DECK_W))
+                .height(Pixels(DECK_H));
             },
         );
+
+        PatchCableOverlay::new(cx, overlay_lens)
+            .position_type(PositionType::SelfDirected)
+            .width(Pixels(DECK_W))
+            .height(Pixels(DECK_H));
     })
     .width(Pixels(DECK_W))
     .height(Pixels(DECK_H));
 }
 
-/// Draw the stompbox with canonical index `idx` at chain position `pos` (0-based).
-fn pedal(cx: &mut Context, lang: i32, mode: NameMode, idx: usize, pos: usize) {
+/// Per-pedal type scale used by the faceplate silkscreen.
+fn size_class(idx: usize) -> &'static str {
+    match idx {
+        0 => "size-ts",
+        2 => "size-ce",
+        3 => "size-ph",
+        6 => "size-cab",
+        _ => "size-boss",
+    }
+}
+
+/// Converts millimetres on the pedal face to logical pixels.
+fn mm(v: f32) -> f32 {
+    v * PX_PER_MM
+}
+
+/// Draw the stompbox with canonical index `idx` at chain position `pos`, using its real enclosure
+/// footprint `face` in deck coordinates.
+fn pedal(cx: &mut Context, lang: i32, mode: NameMode, idx: usize, pos: usize, face: Rect) {
     let spec = PEDALS[idx];
     let palette = spec.palette;
-    let accent = palette.accent;
-    let light_ink = palette.class == "ink-light";
 
     let inspired = if spec.inspired == CAB_DESCRIPTION {
         tr(lang, "cab_description").to_string()
@@ -1553,380 +1582,1108 @@ fn pedal(cx: &mut Context, lang: i32, mode: NameMode, idx: usize, pos: usize) {
     };
 
     ZStack::new(cx, |cx| {
-        Plate::new(cx, palette, spec.enclosure).position_type(PositionType::SelfDirected);
-
-        VStack::new(cx, |cx| {
-            // Top hardware header: drag grip, slot badge, title, and quick left/right arrows.
-            HStack::new(cx, |cx| {
-                DragGrip::new(
-                    cx,
-                    light_ink,
-                    move |cx| cx.emit(UiMsg::BeginDragPedal(pos)),
-                    |cx, x, y| cx.emit(UiMsg::UpdateDragCursor(x, y)),
-                    |cx, x, y| cx.emit(UiMsg::EndDragPedal(x, y)),
-                )
-                .width(Pixels(16.0))
-                .height(Pixels(22.0))
-                .top(Stretch(1.0))
-                .bottom(Stretch(1.0));
-
-                Label::new(cx, &format!("{}", pos + 1))
-                    .class("pedal-index")
-                    .class("dim-text")
-                    .width(Pixels(12.0))
-                    .top(Stretch(1.0))
-                    .bottom(Stretch(1.0));
-
-                VStack::new(cx, |cx| {
-                    Label::new(cx, &title).class("pedal-title");
-                    if !subtitle.is_empty() {
-                        Label::new(cx, &subtitle)
-                            .class("pedal-sub")
-                            .class("dim-text");
-                    }
-                })
-                .height(Auto)
-                .width(Stretch(1.0))
-                .top(Stretch(1.0))
-                .bottom(Stretch(1.0));
-
-                HStack::new(cx, |cx| {
-                    if pos > 0 {
-                        Button::new(
-                            cx,
-                            move |cx| cx.emit(UiMsg::MovePedalLeft(idx)),
-                            |cx| Label::new(cx, "‹"),
-                        )
-                        .class("move-btn");
-                    }
-                    if pos < 6 {
-                        Button::new(
-                            cx,
-                            move |cx| cx.emit(UiMsg::MovePedalRight(idx)),
-                            |cx| Label::new(cx, "›"),
-                        )
-                        .class("move-btn");
-                    }
-                })
-                .col_between(Pixels(2.0))
-                .width(Auto)
-                .height(Auto)
-                .top(Stretch(1.0))
-                .bottom(Stretch(1.0));
-            })
-            .col_between(Pixels(3.0))
-            .height(Pixels(28.0));
-
-            // Authentic pedal controls + LED layout.
-            VStack::new(cx, |cx| {
-                pedal_controls(cx, lang, idx, accent, spec.knob);
-            })
-            .height(Stretch(1.0))
-            .child_top(Stretch(1.0))
-            .child_bottom(Stretch(1.0))
-            .row_between(Pixels(2.0));
-
-            // Authentic footswitch section per pedal style.
-            pedal_footswitch(cx, idx, spec.footswitch, spec.stamp, accent);
+        // The pedal hardware face, drawn with the original enclosure proportions.
+        ZStack::new(cx, |cx| {
+            Plate::new(cx, palette, spec.enclosure, spec.width_mm, spec.depth_mm)
+                .position_type(PositionType::SelfDirected);
+            face_content(cx, lang, idx, spec, &title, &subtitle);
         })
         .position_type(PositionType::SelfDirected)
-        .child_left(Pixels(10.0))
-        .child_right(Pixels(10.0))
-        .child_top(Pixels(8.0))
-        .child_bottom(Pixels(10.0))
-        .row_between(Pixels(2.0));
+        .left(Pixels(0.0))
+        .top(Pixels(STRIP_H))
+        .width(Pixels(face.w))
+        .height(Pixels(face.h));
 
-        Dim::new(cx, Data::params.map(move |p| !on_param(p, idx).value()))
-            .position_type(PositionType::SelfDirected);
+        // Thin editor strip above the enclosure: reorder handle, slot number and arrows.
+        pedal_strip(cx, pos, idx);
     })
-    .class(palette.class)
-    .width(Pixels(PEDAL_W))
-    .height(Pixels(PEDAL_H));
+    .class(size_class(idx))
+    .position_type(PositionType::SelfDirected)
+    .left(Pixels(face.x))
+    .top(Pixels(face.y - STRIP_H))
+    .width(Pixels(face.w))
+    .height(Pixels(face.h + STRIP_H));
 }
 
-/// Hardware-authentic footswitch & LED placement at the bottom of each stompbox.
-fn pedal_footswitch(
-    cx: &mut Context,
-    idx: usize,
-    style: FootswitchStyle,
-    stamp: &'static str,
-    accent: [u8; 3],
-) {
-    match style {
-        FootswitchStyle::BossTreadle => {
-            // Iconic Boss full-width black rubber treadle with brand-free model stamp overlaid.
-            ZStack::new(cx, |cx| {
-                Footswitch::new(cx, Data::params, move |p| on_param(p, idx), style)
-                    .width(Stretch(1.0))
-                    .height(Stretch(1.0));
-                Label::new(cx, stamp)
-                    .class("treadle-stamp")
-                    .hoverable(false)
-                    .width(Stretch(1.0))
-                    .text_align(TextAlign::Center)
-                    .top(Pixels(26.0));
-            })
-            .width(Pixels(172.0))
-            .height(Pixels(78.0))
-            .left(Stretch(1.0))
-            .right(Stretch(1.0));
-        }
-        FootswitchStyle::RectangularPad => {
-            // Classic TS-808/TS9 nameplate band text + wide rectangular rubber stomp pad.
-            VStack::new(cx, |cx| {
-                Label::new(cx, stamp)
-                    .class("band-stamp")
-                    .width(Stretch(1.0))
-                    .text_align(TextAlign::Center)
-                    .bottom(Pixels(6.0));
-                Footswitch::new(cx, Data::params, move |p| on_param(p, idx), style)
-                    .width(Pixels(114.0))
-                    .height(Pixels(52.0))
-                    .left(Stretch(1.0))
-                    .right(Stretch(1.0));
-            })
-            .height(Pixels(78.0))
-            .child_top(Stretch(1.0));
-        }
-        FootswitchStyle::VintagePad => {
-            // Vintage CE-1 nameplate stamp + heavy-duty recessed rubber stomp pad.
-            VStack::new(cx, |cx| {
-                Label::new(cx, stamp)
-                    .class("band-stamp")
-                    .width(Stretch(1.0))
-                    .text_align(TextAlign::Center)
-                    .bottom(Pixels(3.0));
-                Footswitch::new(cx, Data::params, move |p| on_param(p, idx), style)
-                    .width(Pixels(126.0))
-                    .height(Pixels(48.0))
-                    .left(Stretch(1.0))
-                    .right(Stretch(1.0));
-            })
-            .height(Pixels(66.0))
-            .child_top(Stretch(1.0));
-        }
-        FootswitchStyle::Chrome3Pdt => {
-            // Bare chrome 3PDT stomp switch (Phase 90 / Cab Sim) with LED nearby.
-            VStack::new(cx, |cx| {
-                HStack::new(cx, |cx| {
-                    Led::new(
-                        cx,
-                        Data::params.map(move |p| on_param(p, idx).value()),
-                        accent,
-                    )
-                    .width(Pixels(9.0))
-                    .height(Pixels(9.0))
-                    .top(Stretch(1.0))
-                    .bottom(Stretch(1.0))
-                    .right(Pixels(12.0));
-                    Footswitch::new(cx, Data::params, move |p| on_param(p, idx), style)
-                        .width(Pixels(42.0))
-                        .height(Pixels(42.0));
-                    Element::new(cx)
-                        .width(Pixels(21.0))
-                        .height(Pixels(1.0))
-                        .hoverable(false);
-                })
-                .height(Pixels(44.0))
-                .child_left(Stretch(1.0))
-                .child_right(Stretch(1.0));
-                Label::new(cx, stamp)
-                    .class("mxr-stamp")
-                    .width(Stretch(1.0))
-                    .text_align(TextAlign::Center);
-            })
-            .height(Pixels(68.0))
-            .row_between(Pixels(4.0))
-            .child_top(Stretch(1.0));
-        }
-    }
-}
-
-/// Authentic control layout for each of the 7 stompboxes.
-fn pedal_controls(cx: &mut Context, lang: i32, idx: usize, accent: [u8; 3], knob_style: KnobStyle) {
-    match idx {
-        // 0: Green Overdrive (TS-808/TS9 triangle: DRIVE top-left, LEVEL top-right, red LED + small TONE center-low)
-        0 => {
-            knob_row(cx, |cx| {
-                knob_cell(cx, lang, "drive", 46.0, accent, knob_style, |p| &p.gd_drive);
-                VStack::new(cx, |cx| {
-                    Led::new(cx, Data::params.map(|p| p.gd_on.value()), accent)
-                        .width(Pixels(8.0))
-                        .height(Pixels(8.0))
-                        .left(Stretch(1.0))
-                        .right(Stretch(1.0))
-                        .top(Pixels(10.0));
-                })
-                .width(Pixels(24.0))
-                .height(Auto);
-                knob_cell(cx, lang, "level", 46.0, accent, knob_style, |p| &p.gd_level);
-            });
-            knob_row(cx, |cx| {
-                knob_cell(cx, lang, "tone", 38.0, accent, knob_style, |p| &p.gd_tone);
-            });
-        }
-        // 1: Amber Distortion (Boss DS-1: CHECK LED top-center, TONE left, LEVEL center-low, DIST right)
-        1 => {
-            check_led_row(cx, idx, accent);
-            knob_row(cx, |cx| {
-                knob_cell(cx, lang, "tone", 46.0, accent, knob_style, |p| &p.as_tone);
-                VStack::new(cx, |cx| {
-                    knob_cell(cx, lang, "level", 38.0, accent, knob_style, |p| &p.as_level);
-                })
-                .top(Pixels(16.0))
-                .height(Auto)
-                .width(Auto);
-                knob_cell(cx, lang, "dist", 46.0, accent, knob_style, |p| &p.as_dist);
-            });
-        }
-        // 2: Blue Chorus/Vibrato (Boss CE-1: red LED, LEVEL / DEPTH / RATE, Vibrato toggle)
-        2 => {
-            check_led_row(cx, idx, accent);
-            knob_row(cx, |cx| {
-                knob_cell(cx, lang, "level", 44.0, accent, knob_style, |p| &p.ch_level);
-                knob_cell(cx, lang, "depth", 44.0, accent, knob_style, |p| &p.ch_depth);
-                knob_cell(cx, lang, "rate", 44.0, accent, knob_style, |p| &p.ch_rate);
-            });
-            pill(cx, tr(lang, "vibrato"), |cx| {
-                ParamButton::new(cx, Data::params, |p| &p.ch_vibrato)
-            });
-        }
-        // 3: 90 Phase (MXR Phase 90: single large central SPEED knob)
-        3 => knob_row(cx, |cx| {
-            knob_cell(cx, lang, "speed", 84.0, accent, knob_style, |p| &p.ph_speed);
-        }),
-        // 4: Digital Delay 3 (Boss DD-3: CHECK LED, E.LEVEL / F.BACK / TIME + Hold mode switch)
-        4 => {
-            check_led_row(cx, idx, accent);
-            knob_row(cx, |cx| {
-                knob_cell(cx, lang, "e_level", 42.0, accent, knob_style, |p| {
-                    &p.dd_level
-                });
-                knob_cell(cx, lang, "feedback", 42.0, accent, knob_style, |p| {
-                    &p.dd_feedback
-                });
-                knob_cell(cx, lang, "time", 42.0, accent, knob_style, |p| &p.dd_time);
-            });
-            pill(cx, tr(lang, "hold"), |cx| {
-                ParamButton::new(cx, Data::params, |p| &p.dd_hold)
-            });
-        }
-        // 5: Analog Delay 2 (Boss DM-2: CHECK LED, RATE left, INTENSITY center-low, ECHO right)
-        5 => {
-            check_led_row(cx, idx, accent);
-            knob_row(cx, |cx| {
-                knob_cell(cx, lang, "rate", 46.0, accent, knob_style, |p| &p.ad_rate);
-                VStack::new(cx, |cx| {
-                    knob_cell(cx, lang, "intensity", 38.0, accent, knob_style, |p| {
-                        &p.ad_intensity
-                    });
-                })
-                .top(Pixels(16.0))
-                .height(Auto)
-                .width(Auto);
-                knob_cell(cx, lang, "echo", 46.0, accent, knob_style, |p| &p.ad_echo);
-            });
-        }
-        // 6: Cab Sim (Boutique 5-knob IR / Cab Sim stompbox)
-        _ => {
-            knob_row(cx, |cx| {
-                knob_cell(cx, lang, "low", 40.0, accent, knob_style, |p| &p.cab_low);
-                knob_cell(cx, lang, "mid", 40.0, accent, knob_style, |p| &p.cab_mid);
-                knob_cell(cx, lang, "high", 40.0, accent, knob_style, |p| &p.cab_high);
-            });
-            knob_row(cx, |cx| {
-                knob_cell(cx, lang, "presence", 40.0, accent, knob_style, |p| {
-                    &p.cab_presence
-                });
-                knob_cell(cx, lang, "output", 40.0, accent, knob_style, |p| {
-                    &p.cab_output
-                });
-            });
-        }
-    }
-}
-
-fn check_led_row(cx: &mut Context, idx: usize, accent: [u8; 3]) {
+/// Editor-only strip above the enclosure, kept outside the pedal face so the hardware stays clean.
+fn pedal_strip(cx: &mut Context, pos: usize, idx: usize) {
     HStack::new(cx, |cx| {
-        Label::new(cx, "CHECK")
-            .class("check-label")
-            .class("dim-text")
-            .right(Pixels(5.0))
+        DragGrip::new(
+            cx,
+            true,
+            move |cx| cx.emit(UiMsg::BeginDragPedal(pos)),
+            |cx, x, y| cx.emit(UiMsg::UpdateDragCursor(x, y)),
+            |cx, x, y| cx.emit(UiMsg::EndDragPedal(x, y)),
+        )
+        .width(Pixels(12.0))
+        .height(Pixels(12.0));
+
+        Label::new(cx, &format!("{}", pos + 1))
+            .class("strip-index")
+            .width(Pixels(10.0))
             .top(Stretch(1.0))
             .bottom(Stretch(1.0));
-        Led::new(
-            cx,
-            Data::params.map(move |p| on_param(p, idx).value()),
-            accent,
-        )
-        .width(Pixels(8.0))
-        .height(Pixels(8.0))
-        .top(Stretch(1.0))
-        .bottom(Stretch(1.0));
+
+        Element::new(cx)
+            .width(Stretch(1.0))
+            .height(Pixels(1.0))
+            .hoverable(false);
+
+        if pos > 0 {
+            Button::new(
+                cx,
+                move |cx| cx.emit(UiMsg::MovePedalLeft(idx)),
+                |cx| Label::new(cx, "‹"),
+            )
+            .class("strip-btn");
+        }
+        if pos < 6 {
+            Button::new(
+                cx,
+                move |cx| cx.emit(UiMsg::MovePedalRight(idx)),
+                |cx| Label::new(cx, "›"),
+            )
+            .class("strip-btn");
+        }
     })
-    .height(Pixels(12.0))
-    .child_left(Stretch(1.0))
-    .child_right(Stretch(1.0));
+    .position_type(PositionType::SelfDirected)
+    .left(Pixels(4.0))
+    .right(Pixels(4.0))
+    .top(Pixels(0.0))
+    .height(Pixels(STRIP_H))
+    .col_between(Pixels(2.0));
 }
 
-fn knob_row<F: FnOnce(&mut Context)>(cx: &mut Context, content: F) {
-    HStack::new(cx, content)
-        .height(Auto)
-        .child_left(Stretch(1.0))
-        .child_right(Stretch(1.0))
-        .col_between(Pixels(2.0));
-}
-
-/// A labelled hardware knob with a compact value readout underneath.
-fn knob_cell<F>(
+/// One absolutely positioned silkscreen label on the pedal face.
+#[allow(clippy::too_many_arguments)]
+fn face_label(
     cx: &mut Context,
-    lang: i32,
-    key: &'static str,
-    size: f32,
+    text: &str,
+    class: &'static str,
+    color: &'static str,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    align: TextAlign,
+) {
+    Label::new(cx, text)
+        .class(class)
+        .class(color)
+        .position_type(PositionType::SelfDirected)
+        .left(Pixels(x))
+        .top(Pixels(y))
+        .width(Pixels(w))
+        .height(Pixels(h))
+        .text_align(align)
+        .hoverable(false);
+}
+
+/// Vertical silkscreen lettering ("OUTPUT" / "INPUT") printed one character per line.
+fn face_vertical(
+    cx: &mut Context,
+    text: &str,
+    class: &'static str,
+    color: &'static str,
+    x: f32,
+    y: f32,
+) {
+    VStack::new(cx, |cx| {
+        for ch in text.chars() {
+            Label::new(cx, &ch.to_string())
+                .class(class)
+                .class(color)
+                .width(Stretch(1.0))
+                .text_align(TextAlign::Center);
+        }
+    })
+    .position_type(PositionType::SelfDirected)
+    .left(Pixels(x))
+    .top(Pixels(y))
+    .width(Pixels(8.0))
+    .row_between(Pixels(-1.0))
+    .hoverable(false);
+}
+
+/// Absolutely positioned hardware knob.
+#[allow(clippy::too_many_arguments)]
+fn face_knob<F>(
+    cx: &mut Context,
     accent: [u8; 3],
+    print: [u8; 3],
     style: KnobStyle,
     param: F,
+    x: f32,
+    y: f32,
+    size: f32,
 ) where
     F: 'static + Copy + Fn(&Arc<OgsParams>) -> &FloatParam,
 {
-    VStack::new(cx, |cx| {
-        Label::new(cx, tr(lang, key))
-            .class("knob-label")
-            .class("dim-text")
-            .width(Stretch(1.0))
-            .text_align(TextAlign::Center);
-        Knob::new(cx, Data::gui.get(cx), Data::params, param, accent, style)
-            .width(Pixels(size))
-            .height(Pixels(size))
-            .left(Stretch(1.0))
-            .right(Stretch(1.0));
-        Label::new(
-            cx,
-            ParamWidgetBase::make_lens(Data::params, param, |p| {
-                p.normalized_value_to_string(p.modulated_normalized_value(), true)
-            }),
-        )
-        .class("knob-value")
-        .class("dim-text")
-        .width(Stretch(1.0))
-        .text_align(TextAlign::Center);
-    })
-    .width(Pixels(size.max(50.0) + 8.0))
-    .height(Auto)
-    .row_between(Pixels(1.0));
+    Knob::new(
+        cx,
+        Data::gui.get(cx),
+        Data::params,
+        param,
+        accent,
+        print,
+        style,
+    )
+    .position_type(PositionType::SelfDirected)
+    .left(Pixels(x - size * 0.5))
+    .top(Pixels(y - size * 0.5))
+    .width(Pixels(size))
+    .height(Pixels(size));
 }
 
-/// A small toggle pill (Vibrato or Hold) centred under the knobs.
-fn pill<F>(cx: &mut Context, text: &'static str, button: F)
-where
-    F: FnOnce(&mut Context) -> Handle<ParamButton>,
+/// Absolutely positioned footswitch bound to a boolean parameter.
+fn face_switch<F>(
+    cx: &mut Context,
+    style: FootswitchStyle,
+    param: F,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+) where
+    F: 'static + Copy + Fn(&Arc<OgsParams>) -> &BoolParam,
 {
-    HStack::new(cx, |cx| {
-        button(cx).with_label(text).class("pill");
-    })
-    .height(Auto)
-    .child_left(Stretch(1.0))
-    .child_right(Stretch(1.0));
+    Footswitch::new(cx, Data::params, param, style)
+        .position_type(PositionType::SelfDirected)
+        .left(Pixels(x))
+        .top(Pixels(y))
+        .width(Pixels(w))
+        .height(Pixels(h));
+}
+
+/// Reverse-engineered control layout of each original pedal, brand marks removed.
+fn face_content(
+    cx: &mut Context,
+    lang: i32,
+    idx: usize,
+    spec: PedalSpec,
+    title: &str,
+    subtitle: &str,
+) {
+    let accent = spec.palette.accent;
+    let print = spec.palette.print;
+    let knob = spec.knob;
+
+    match idx {
+        // 0: TS-808 / TS9. Stepped 70 x 125 mm enclosure.
+        0 => {
+            face_label(
+                cx,
+                &title.to_uppercase(),
+                "face-title",
+                "print-white",
+                mm(10.0),
+                mm(53.0),
+                mm(50.0),
+                mm(9.0),
+                TextAlign::Center,
+            );
+            if !subtitle.is_empty() {
+                face_label(
+                    cx,
+                    subtitle,
+                    "face-sub",
+                    "print-white-soft",
+                    mm(8.0),
+                    mm(62.0),
+                    mm(54.0),
+                    mm(4.0),
+                    TextAlign::Center,
+                );
+            }
+            face_label(
+                cx,
+                spec.stamp,
+                "face-print",
+                "print-white",
+                mm(4.0),
+                mm(29.0),
+                mm(24.0),
+                mm(4.0),
+                TextAlign::Center,
+            );
+            face_label(
+                cx,
+                tr(lang, "level").to_uppercase().as_str(),
+                "face-print",
+                "print-white",
+                mm(42.0),
+                mm(29.0),
+                mm(24.0),
+                mm(4.0),
+                TextAlign::Center,
+            );
+            face_label(
+                cx,
+                tr(lang, "tone").to_uppercase().as_str(),
+                "face-print",
+                "print-white",
+                mm(23.0),
+                mm(10.5),
+                mm(24.0),
+                mm(4.0),
+                TextAlign::Center,
+            );
+            face_vertical(cx, "OUTPUT", "face-vert", "print-white", mm(4.0), mm(56.0));
+            face_vertical(cx, "INPUT", "face-vert", "print-white", mm(61.0), mm(56.0));
+            face_label(
+                cx,
+                spec.stamp,
+                "face-stamp",
+                "print-white",
+                mm(10.0),
+                mm(111.0),
+                mm(50.0),
+                mm(5.0),
+                TextAlign::Center,
+            );
+
+            face_knob(
+                cx,
+                accent,
+                print,
+                knob,
+                |p| &p.gd_drive,
+                mm(16.0),
+                mm(19.0),
+                mm(17.0),
+            );
+            face_knob(
+                cx,
+                accent,
+                print,
+                knob,
+                |p| &p.gd_tone,
+                mm(35.0),
+                mm(30.5),
+                mm(17.0),
+            );
+            face_knob(
+                cx,
+                accent,
+                print,
+                knob,
+                |p| &p.gd_level,
+                mm(54.0),
+                mm(19.0),
+                mm(17.0),
+            );
+
+            Led::new(cx, Data::params.map(|p| p.gd_on.value()), accent)
+                .position_type(PositionType::SelfDirected)
+                .left(Pixels(mm(33.0)))
+                .top(Pixels(mm(6.0)))
+                .width(Pixels(mm(4.0)))
+                .height(Pixels(mm(4.0)));
+
+            face_switch(
+                cx,
+                spec.footswitch,
+                move |p| on_param(p, idx),
+                mm(23.0),
+                mm(84.0),
+                mm(24.0),
+                mm(21.0),
+            );
+        }
+        // 1: DS-1. 73 x 129 mm compact with a raised orange deck.
+        1 => {
+            face_label(
+                cx,
+                "CHECK",
+                "face-check",
+                "print-black",
+                mm(18.0),
+                mm(3.5),
+                mm(37.0),
+                mm(4.0),
+                TextAlign::Center,
+            );
+            Led::new(cx, Data::params.map(|p| p.as_on.value()), accent)
+                .position_type(PositionType::SelfDirected)
+                .left(Pixels(mm(34.5)))
+                .top(Pixels(mm(8.0)))
+                .width(Pixels(mm(4.0)))
+                .height(Pixels(mm(4.0)));
+
+            face_label(
+                cx,
+                tr(lang, "tone").to_uppercase().as_str(),
+                "face-print",
+                "print-black",
+                mm(3.0),
+                mm(41.0),
+                mm(25.0),
+                mm(4.0),
+                TextAlign::Center,
+            );
+            face_label(
+                cx,
+                tr(lang, "level").to_uppercase().as_str(),
+                "face-print",
+                "print-black",
+                mm(24.0),
+                mm(23.0),
+                mm(25.0),
+                mm(4.0),
+                TextAlign::Center,
+            );
+            face_label(
+                cx,
+                tr(lang, "dist").to_uppercase().as_str(),
+                "face-print",
+                "print-black",
+                mm(45.0),
+                mm(41.0),
+                mm(25.0),
+                mm(4.0),
+                TextAlign::Center,
+            );
+
+            face_knob(
+                cx,
+                accent,
+                print,
+                knob,
+                |p| &p.as_tone,
+                mm(16.0),
+                mm(31.0),
+                mm(18.0),
+            );
+            face_knob(
+                cx,
+                accent,
+                print,
+                knob,
+                |p| &p.as_level,
+                mm(36.5),
+                mm(38.5),
+                mm(18.0),
+            );
+            face_knob(
+                cx,
+                accent,
+                print,
+                knob,
+                |p| &p.as_dist,
+                mm(57.0),
+                mm(31.0),
+                mm(18.0),
+            );
+
+            face_label(
+                cx,
+                title,
+                "face-title",
+                "print-black",
+                mm(3.0),
+                mm(54.0),
+                mm(67.0),
+                mm(9.0),
+                TextAlign::Center,
+            );
+            if !subtitle.is_empty() {
+                face_label(
+                    cx,
+                    subtitle,
+                    "face-sub",
+                    "print-black-soft",
+                    mm(3.0),
+                    mm(63.5),
+                    mm(67.0),
+                    mm(4.5),
+                    TextAlign::Center,
+                );
+            }
+            face_label(
+                cx,
+                "OUTPUT",
+                "face-print",
+                "print-black",
+                mm(3.0),
+                mm(50.0),
+                mm(20.0),
+                mm(4.0),
+                TextAlign::Left,
+            );
+            face_label(
+                cx,
+                "INPUT",
+                "face-print",
+                "print-black",
+                mm(50.0),
+                mm(50.0),
+                mm(20.0),
+                mm(4.0),
+                TextAlign::Right,
+            );
+
+            face_switch(
+                cx,
+                spec.footswitch,
+                move |p| on_param(p, idx),
+                mm(3.0),
+                mm(78.0),
+                mm(67.0),
+                mm(46.0),
+            );
+            face_label(
+                cx,
+                spec.stamp,
+                "treadle-stamp",
+                "print-treadle",
+                mm(16.0),
+                mm(99.0),
+                mm(41.0),
+                mm(5.0),
+                TextAlign::Center,
+            );
+        }
+        // 2: CE-1 console. 260 x 180 mm landscape enclosure with a silver control strip.
+        2 => {
+            for (key, x) in [("level", 60.0), ("depth", 130.0), ("rate", 200.0)] {
+                face_label(
+                    cx,
+                    tr(lang, key),
+                    "face-print",
+                    "print-black",
+                    mm(x - 22.0),
+                    mm(10.0),
+                    mm(44.0),
+                    mm(4.5),
+                    TextAlign::Center,
+                );
+            }
+            face_knob(
+                cx,
+                accent,
+                [30, 30, 32],
+                knob,
+                |p| &p.ch_level,
+                mm(60.0),
+                mm(30.0),
+                mm(18.0),
+            );
+            face_knob(
+                cx,
+                accent,
+                [30, 30, 32],
+                knob,
+                |p| &p.ch_depth,
+                mm(130.0),
+                mm(30.0),
+                mm(18.0),
+            );
+            face_knob(
+                cx,
+                accent,
+                [30, 30, 32],
+                knob,
+                |p| &p.ch_rate,
+                mm(200.0),
+                mm(30.0),
+                mm(18.0),
+            );
+
+            Led::new(cx, Data::params.map(|p| p.ch_on.value()), accent)
+                .position_type(PositionType::SelfDirected)
+                .left(Pixels(mm(18.0)))
+                .top(Pixels(mm(54.0)))
+                .width(Pixels(mm(5.0)))
+                .height(Pixels(mm(5.0)));
+            Led::new(cx, Data::params.map(|p| p.ch_vibrato.value()), accent)
+                .position_type(PositionType::SelfDirected)
+                .left(Pixels(mm(237.0)))
+                .top(Pixels(mm(54.0)))
+                .width(Pixels(mm(5.0)))
+                .height(Pixels(mm(5.0)));
+
+            face_label(
+                cx,
+                title,
+                "face-title",
+                "print-orange",
+                mm(8.0),
+                mm(56.0),
+                mm(244.0),
+                mm(12.0),
+                TextAlign::Center,
+            );
+            if !subtitle.is_empty() {
+                face_label(
+                    cx,
+                    subtitle,
+                    "face-sub",
+                    "print-orange-soft",
+                    mm(8.0),
+                    mm(68.0),
+                    mm(244.0),
+                    mm(6.0),
+                    TextAlign::Center,
+                );
+            }
+
+            face_switch(
+                cx,
+                spec.footswitch,
+                move |p| on_param(p, idx),
+                mm(54.0),
+                mm(92.0),
+                mm(40.0),
+                mm(40.0),
+            );
+            face_switch(
+                cx,
+                spec.footswitch,
+                |p| &p.ch_vibrato,
+                mm(166.0),
+                mm(92.0),
+                mm(40.0),
+                mm(40.0),
+            );
+            face_label(
+                cx,
+                "NORMAL/EFFECT",
+                "face-switch",
+                "print-white",
+                mm(44.0),
+                mm(135.0),
+                mm(60.0),
+                mm(4.5),
+                TextAlign::Center,
+            );
+            face_label(
+                cx,
+                "VIBRATO/CHORUS",
+                "face-switch",
+                "print-white",
+                mm(156.0),
+                mm(135.0),
+                mm(60.0),
+                mm(4.5),
+                TextAlign::Center,
+            );
+            face_label(
+                cx,
+                spec.stamp,
+                "face-stamp",
+                "print-orange",
+                mm(8.0),
+                mm(164.0),
+                mm(244.0),
+                mm(7.0),
+                TextAlign::Center,
+            );
+        }
+        // 3: MXR Phase 90. 64 x 114 mm Hammond box.
+        3 => {
+            face_knob(
+                cx,
+                accent,
+                print,
+                knob,
+                |p| &p.ph_speed,
+                mm(32.0),
+                mm(21.0),
+                mm(21.0),
+            );
+            face_label(
+                cx,
+                tr(lang, "speed").to_uppercase().as_str(),
+                "face-print",
+                "print-black",
+                mm(18.0),
+                mm(34.0),
+                mm(28.0),
+                mm(4.0),
+                TextAlign::Center,
+            );
+            Led::new(cx, Data::params.map(|p| p.ph_on.value()), accent)
+                .position_type(PositionType::SelfDirected)
+                .left(Pixels(mm(30.0)))
+                .top(Pixels(mm(43.0)))
+                .width(Pixels(mm(4.0)))
+                .height(Pixels(mm(4.0)));
+
+            face_vertical(cx, "OUTPUT", "face-vert", "print-black", mm(3.0), mm(38.0));
+            face_vertical(cx, "INPUT", "face-vert", "print-black", mm(57.0), mm(38.0));
+
+            face_switch(
+                cx,
+                spec.footswitch,
+                move |p| on_param(p, idx),
+                mm(23.0),
+                mm(56.0),
+                mm(18.0),
+                mm(18.0),
+            );
+
+            face_label(
+                cx,
+                title,
+                "face-title",
+                "print-black",
+                mm(2.0),
+                mm(88.0),
+                mm(60.0),
+                mm(10.0),
+                TextAlign::Center,
+            );
+            if !subtitle.is_empty() {
+                face_label(
+                    cx,
+                    subtitle,
+                    "face-sub",
+                    "print-black-soft",
+                    mm(2.0),
+                    mm(99.0),
+                    mm(60.0),
+                    mm(4.5),
+                    TextAlign::Center,
+                );
+            }
+        }
+        // 4: DD-3. 73 x 129 mm compact with a black control panel.
+        4 => {
+            face_label(
+                cx,
+                "CHECK",
+                "face-check",
+                "print-panel",
+                mm(18.0),
+                mm(3.5),
+                mm(37.0),
+                mm(4.0),
+                TextAlign::Center,
+            );
+            Led::new(cx, Data::params.map(|p| p.dd_on.value()), accent)
+                .position_type(PositionType::SelfDirected)
+                .left(Pixels(mm(34.5)))
+                .top(Pixels(mm(8.0)))
+                .width(Pixels(mm(4.0)))
+                .height(Pixels(mm(4.0)));
+
+            face_label(
+                cx,
+                tr(lang, "e_level").to_uppercase().as_str(),
+                "face-print",
+                "print-panel",
+                mm(3.0),
+                mm(40.0),
+                mm(24.0),
+                mm(4.0),
+                TextAlign::Center,
+            );
+            face_label(
+                cx,
+                tr(lang, "feedback").to_uppercase().as_str(),
+                "face-print",
+                "print-panel",
+                mm(24.5),
+                mm(40.0),
+                mm(24.0),
+                mm(4.0),
+                TextAlign::Center,
+            );
+            face_label(
+                cx,
+                tr(lang, "time").to_uppercase().as_str(),
+                "face-print",
+                "print-panel",
+                mm(46.0),
+                mm(40.0),
+                mm(24.0),
+                mm(4.0),
+                TextAlign::Center,
+            );
+
+            face_knob(
+                cx,
+                accent,
+                print,
+                knob,
+                |p| &p.dd_level,
+                mm(16.0),
+                mm(31.0),
+                mm(17.0),
+            );
+            face_knob(
+                cx,
+                accent,
+                print,
+                knob,
+                |p| &p.dd_feedback,
+                mm(36.5),
+                mm(31.0),
+                mm(17.0),
+            );
+            face_knob(
+                cx,
+                accent,
+                print,
+                knob,
+                |p| &p.dd_time,
+                mm(57.0),
+                mm(31.0),
+                mm(17.0),
+            );
+
+            ParamButton::new(cx, Data::params, |p| &p.dd_hold)
+                .with_label("HOLD")
+                .class("panel-switch")
+                .position_type(PositionType::SelfDirected)
+                .left(Pixels(mm(52.0)))
+                .top(Pixels(mm(2.5)))
+                .width(Pixels(mm(18.0)))
+                .height(Pixels(mm(6.5)));
+
+            face_label(
+                cx,
+                title,
+                "face-title",
+                "print-blue",
+                mm(3.0),
+                mm(54.0),
+                mm(67.0),
+                mm(9.0),
+                TextAlign::Center,
+            );
+            if !subtitle.is_empty() {
+                face_label(
+                    cx,
+                    subtitle,
+                    "face-sub",
+                    "print-blue-soft",
+                    mm(3.0),
+                    mm(63.5),
+                    mm(67.0),
+                    mm(4.5),
+                    TextAlign::Center,
+                );
+            }
+            face_label(
+                cx,
+                "OUTPUT",
+                "face-print",
+                "print-blue",
+                mm(3.0),
+                mm(51.0),
+                mm(20.0),
+                mm(4.0),
+                TextAlign::Left,
+            );
+            face_label(
+                cx,
+                "INPUT",
+                "face-print",
+                "print-blue",
+                mm(50.0),
+                mm(51.0),
+                mm(20.0),
+                mm(4.0),
+                TextAlign::Right,
+            );
+
+            face_switch(
+                cx,
+                spec.footswitch,
+                move |p| on_param(p, idx),
+                mm(3.0),
+                mm(78.0),
+                mm(67.0),
+                mm(46.0),
+            );
+            face_label(
+                cx,
+                spec.stamp,
+                "treadle-stamp",
+                "print-treadle",
+                mm(16.0),
+                mm(99.0),
+                mm(41.0),
+                mm(5.0),
+                TextAlign::Center,
+            );
+        }
+        // 5: DM-2. 73 x 129 mm compact, pink face, black silkscreen.
+        5 => {
+            face_label(
+                cx,
+                "CHECK",
+                "face-check",
+                "print-black",
+                mm(18.0),
+                mm(4.0),
+                mm(37.0),
+                mm(4.0),
+                TextAlign::Center,
+            );
+            Led::new(cx, Data::params.map(|p| p.ad_on.value()), accent)
+                .position_type(PositionType::SelfDirected)
+                .left(Pixels(mm(34.5)))
+                .top(Pixels(mm(8.5)))
+                .width(Pixels(mm(4.0)))
+                .height(Pixels(mm(4.0)));
+
+            face_label(
+                cx,
+                "REPEAT RATE",
+                "face-check",
+                "print-black",
+                mm(2.0),
+                mm(42.0),
+                mm(28.0),
+                mm(4.0),
+                TextAlign::Center,
+            );
+            face_label(
+                cx,
+                tr(lang, "echo").to_uppercase().as_str(),
+                "face-print",
+                "print-black",
+                mm(24.0),
+                mm(24.0),
+                mm(25.0),
+                mm(4.0),
+                TextAlign::Center,
+            );
+            face_label(
+                cx,
+                tr(lang, "intensity").to_uppercase().as_str(),
+                "face-print",
+                "print-black",
+                mm(45.0),
+                mm(42.0),
+                mm(26.0),
+                mm(4.0),
+                TextAlign::Center,
+            );
+
+            face_knob(
+                cx,
+                accent,
+                print,
+                knob,
+                |p| &p.ad_rate,
+                mm(16.0),
+                mm(32.0),
+                mm(17.0),
+            );
+            face_knob(
+                cx,
+                accent,
+                print,
+                knob,
+                |p| &p.ad_echo,
+                mm(36.5),
+                mm(40.0),
+                mm(17.0),
+            );
+            face_knob(
+                cx,
+                accent,
+                print,
+                knob,
+                |p| &p.ad_intensity,
+                mm(57.0),
+                mm(32.0),
+                mm(17.0),
+            );
+
+            face_label(
+                cx,
+                title,
+                "face-title",
+                "print-black",
+                mm(3.0),
+                mm(54.0),
+                mm(67.0),
+                mm(9.0),
+                TextAlign::Center,
+            );
+            if !subtitle.is_empty() {
+                face_label(
+                    cx,
+                    subtitle,
+                    "face-sub",
+                    "print-black-soft",
+                    mm(3.0),
+                    mm(63.5),
+                    mm(67.0),
+                    mm(4.5),
+                    TextAlign::Center,
+                );
+            }
+            face_label(
+                cx,
+                "OUTPUT",
+                "face-print",
+                "print-black",
+                mm(3.0),
+                mm(51.0),
+                mm(20.0),
+                mm(4.0),
+                TextAlign::Left,
+            );
+            face_label(
+                cx,
+                "INPUT",
+                "face-print",
+                "print-black",
+                mm(50.0),
+                mm(51.0),
+                mm(20.0),
+                mm(4.0),
+                TextAlign::Right,
+            );
+
+            face_switch(
+                cx,
+                spec.footswitch,
+                move |p| on_param(p, idx),
+                mm(3.0),
+                mm(78.0),
+                mm(67.0),
+                mm(46.0),
+            );
+            face_label(
+                cx,
+                spec.stamp,
+                "treadle-stamp",
+                "print-treadle",
+                mm(16.0),
+                mm(99.0),
+                mm(41.0),
+                mm(5.0),
+                TextAlign::Center,
+            );
+        }
+        // 6: Boutique cab simulator, 94 x 120 mm.
+        _ => {
+            for (key, x) in [("low", 18.0), ("mid", 47.0), ("high", 76.0)] {
+                face_label(
+                    cx,
+                    tr(lang, key),
+                    "face-print",
+                    "print-cream",
+                    mm(x - 13.0),
+                    mm(7.0),
+                    mm(26.0),
+                    mm(4.0),
+                    TextAlign::Center,
+                );
+            }
+            for (key, x) in [("presence", 32.0), ("output", 62.0)] {
+                face_label(
+                    cx,
+                    tr(lang, key),
+                    "face-print",
+                    "print-cream",
+                    mm(x - 15.0),
+                    mm(35.0),
+                    mm(30.0),
+                    mm(4.0),
+                    TextAlign::Center,
+                );
+            }
+
+            face_knob(
+                cx,
+                accent,
+                print,
+                knob,
+                |p| &p.cab_low,
+                mm(18.0),
+                mm(20.0),
+                mm(15.0),
+            );
+            face_knob(
+                cx,
+                accent,
+                print,
+                knob,
+                |p| &p.cab_mid,
+                mm(47.0),
+                mm(20.0),
+                mm(15.0),
+            );
+            face_knob(
+                cx,
+                accent,
+                print,
+                knob,
+                |p| &p.cab_high,
+                mm(76.0),
+                mm(20.0),
+                mm(15.0),
+            );
+            face_knob(
+                cx,
+                accent,
+                print,
+                knob,
+                |p| &p.cab_presence,
+                mm(32.0),
+                mm(48.0),
+                mm(15.0),
+            );
+            face_knob(
+                cx,
+                accent,
+                print,
+                knob,
+                |p| &p.cab_output,
+                mm(62.0),
+                mm(48.0),
+                mm(15.0),
+            );
+
+            Led::new(cx, Data::params.map(|p| p.cab_on.value()), accent)
+                .position_type(PositionType::SelfDirected)
+                .left(Pixels(mm(57.0)))
+                .top(Pixels(mm(70.0)))
+                .width(Pixels(mm(5.0)))
+                .height(Pixels(mm(5.0)));
+            face_switch(
+                cx,
+                spec.footswitch,
+                move |p| on_param(p, idx),
+                mm(35.0),
+                mm(68.0),
+                mm(22.0),
+                mm(22.0),
+            );
+
+            face_label(
+                cx,
+                title,
+                "face-title",
+                "print-cream",
+                mm(4.0),
+                mm(94.0),
+                mm(86.0),
+                mm(8.0),
+                TextAlign::Center,
+            );
+            if !subtitle.is_empty() {
+                face_label(
+                    cx,
+                    subtitle,
+                    "face-sub",
+                    "print-cream-soft",
+                    mm(4.0),
+                    mm(102.0),
+                    mm(86.0),
+                    mm(4.5),
+                    TextAlign::Center,
+                );
+            }
+        }
+    }
 }
 
 /// Side-mounted brushed aluminum Input/Output Patchbay with 1/4" jack socket, gain knob, and VU meter.
@@ -1961,6 +2718,7 @@ fn io_patchbay<F, R, P, T>(
             Data::params,
             gain,
             IO_ACCENT,
+            [236, 238, 242],
             KnobStyle::MachinedAluminum,
         )
         .width(Pixels(62.0))
@@ -2012,20 +2770,26 @@ fn io_patchbay<F, R, P, T>(
     .row_between(Pixels(7.0));
 }
 
-/// Bay 8 (bottom-right of the pedalboard): Isolated 9V DC Power Supply brick stacked above a
-/// compact MIDI controller module.
-fn bay8_psu_and_midi(cx: &mut Context, lang: i32) {
+/// Power supply / MIDI column at the far right of the row with fewer pedals.
+fn power_column(cx: &mut Context, lang: i32, layout: &BoardLayout) {
+    let psu = layout.psu;
+    let gap = mm(4.0);
+    let psu_h = (psu.h * 0.58).max(80.0);
+    let midi_h = (psu.h - psu_h - gap).max(60.0);
     VStack::new(cx, |cx| {
-        psu_brick(cx, lang);
-        midi_module(cx, lang);
+        psu_brick(cx, lang, psu.w, psu_h);
+        midi_module(cx, lang, psu.w, midi_h);
     })
-    .width(Pixels(PEDAL_W))
-    .height(Pixels(PEDAL_H))
-    .row_between(Pixels(12.0));
+    .position_type(PositionType::SelfDirected)
+    .left(Pixels(psu.x))
+    .top(Pixels(psu.y))
+    .width(Pixels(psu.w))
+    .height(Pixels(psu.h))
+    .row_between(Pixels(gap));
 }
 
 /// Isolated 9V DC power supply brick (`ISO-POWER 8`) with live current draw and DC harness toggle.
-fn psu_brick(cx: &mut Context, lang: i32) {
+fn psu_brick(cx: &mut Context, lang: i32, w: f32, h: f32) {
     let psu_lens = Data::root.map(|d| PsuVisualState {
         slot_active: slot_active_flags(&d.params),
         total_ma: total_psu_ma(&d.params),
@@ -2037,7 +2801,7 @@ fn psu_brick(cx: &mut Context, lang: i32) {
 
         VStack::new(cx, |cx| {
             // Space reserved for the 7 canvas-drawn 9V DC barrel jacks and LEDs at the top.
-            Element::new(cx).height(Pixels(28.0)).hoverable(false);
+            Element::new(cx).height(Pixels(26.0)).hoverable(false);
 
             HStack::new(cx, |cx| {
                 VStack::new(cx, |cx| {
@@ -2056,27 +2820,27 @@ fn psu_brick(cx: &mut Context, lang: i32) {
                 .checked(Data::show_dc_cables);
             })
             .height(Auto)
-            .col_between(Pixels(6.0));
+            .col_between(Pixels(4.0));
 
             Label::new(
                 cx,
                 Data::params.map(|p| format!("{} / {} mA · 9V DC", total_psu_ma(p), PSU_MAX_MA)),
             )
             .class("psu-readout")
-            .top(Pixels(6.0));
+            .top(Pixels(2.0));
         })
         .position_type(PositionType::SelfDirected)
-        .child_left(Pixels(16.0))
-        .child_right(Pixels(16.0))
-        .child_top(Pixels(6.0))
-        .child_bottom(Pixels(10.0));
+        .child_left(Pixels(10.0))
+        .child_right(Pixels(10.0))
+        .child_top(Pixels(4.0))
+        .child_bottom(Pixels(6.0));
     })
-    .width(Pixels(PEDAL_W))
-    .height(Pixels(136.0));
+    .width(Pixels(w))
+    .height(Pixels(h));
 }
 
-/// Compact stompbox-sized MIDI controller module sitting below the isolated PSU.
-fn midi_module(cx: &mut Context, lang: i32) {
+/// Compact MIDI controller module stacked under the isolated PSU.
+fn midi_module(cx: &mut Context, lang: i32, w: f32, h: f32) {
     VStack::new(cx, |cx| {
         HStack::new(cx, |cx| {
             Label::new(cx, "MIDI CTRL").class("card-title");
@@ -2109,7 +2873,8 @@ fn midi_module(cx: &mut Context, lang: i32) {
         })
         .class("target-box")
         .col_between(Pixels(4.0))
-        .child_space(Pixels(5.0));
+        .child_space(Pixels(4.0))
+        .height(Pixels(28.0));
 
         HStack::new(cx, |cx| {
             Button::new(
@@ -2128,18 +2893,14 @@ fn midi_module(cx: &mut Context, lang: i32) {
             .class("btn")
             .width(Stretch(1.0));
         })
-        .height(Auto)
+        .height(Pixels(24.0))
         .col_between(Pixels(6.0));
-
-        Label::new(cx, tr(lang, "midi_hint"))
-            .class("help-text")
-            .width(Pixels(PEDAL_W - 26.0));
     })
     .class("card")
-    .width(Pixels(PEDAL_W))
-    .height(Pixels(148.0))
-    .child_space(Pixels(12.0))
-    .row_between(Pixels(7.0));
+    .width(Pixels(w))
+    .height(Pixels(h))
+    .child_space(Pixels(8.0))
+    .row_between(Pixels(6.0));
 }
 
 fn footer(cx: &mut Context, lang: i32) {
