@@ -1,3 +1,4 @@
+use ogs_dsp::biquad::{Biquad, BiquadKind};
 use std::path::Path;
 
 /// Maximum IR length, in samples at the engine sample rate, accepted by the cabinet.
@@ -156,34 +157,102 @@ impl IrData {
     }
 
     /// Built-in default cab IR (synthetic, royalty-free, generated).
-    /// Small guitar-cab-like impulse: short, bright-to-dark rolloff.
+    /// Models a close-mic'd 1x12 guitar cabinet with speaker excursion rolloff,
+    /// enclosure resonance, midrange voicing, cone notch, and steep top-end
+    /// speaker rolloff, normalized to unity passband gain.
     pub fn builtin_default(sr: u32) -> Self {
-        let len = 512usize;
+        let sr_clamped = sr.max(8_000);
+        let sr_eff = sr_clamped as f32;
+        let len = ((sr_eff * 0.010_67).round() as usize).clamp(256, 1024);
         let mut samples = vec![0.0f32; len];
-        // Simple synthetic IR: decaying impulse with resonances
-        for (i, sample) in samples.iter_mut().enumerate().take(len) {
-            let t = i as f32 / sr as f32;
-            let env = (-t * 180.0).exp();
-            let env2 = (-t * 40.0).exp();
-            let tone = (2.0 * std::f32::consts::PI * 120.0 * t).sin() * 0.4
-                + (2.0 * std::f32::consts::PI * 800.0 * t).sin() * 0.25
-                + (2.0 * std::f32::consts::PI * 2500.0 * t).sin() * 0.15 * (-t * 220.0).exp()
-                + (2.0 * std::f32::consts::PI * 4500.0 * t).sin() * 0.05 * (-t * 400.0).exp();
-            *sample = tone * (env * 0.7 + env2 * 0.3);
+
+        // Unit impulse plus subtle damped enclosure reflections.
+        samples[0] = 1.0;
+        for (delay_ms, gain) in [(1.3f32, -0.14f32), (2.7, 0.08), (4.1, -0.04)] {
+            let idx = (delay_ms * 0.001 * sr_eff).round() as usize;
+            if idx < len {
+                samples[idx] += gain;
+            }
         }
-        // normalize
-        let peak = samples
-            .iter()
-            .map(|s| s.abs())
-            .fold(0.0f32, f32::max)
-            .max(1e-9);
-        let g = 0.9 / peak;
+
+        // Speaker + dynamic-mic acoustic shaping chain.
+        let mut hp = Biquad::new();
+        hp.set(BiquadKind::HighPass, sr_eff, 80.0, 0.707, 0.0);
+
+        let mut cab_thump = Biquad::new();
+        cab_thump.set(BiquadKind::Peak, sr_eff, 115.0, 1.4, 3.5);
+
+        let mut box_dip = Biquad::new();
+        box_dip.set(BiquadKind::Peak, sr_eff, 420.0, 1.1, -3.0);
+
+        let mut presence = Biquad::new();
+        presence.set(BiquadKind::Peak, sr_eff, 2100.0, 1.3, 3.5);
+
+        let mut cone_notch = Biquad::new();
+        cone_notch.set(BiquadKind::Peak, sr_eff, 3800.0, 3.5, -5.0);
+
+        let mut lp1 = Biquad::new();
+        lp1.set(
+            BiquadKind::LowPass,
+            sr_eff,
+            4800.0_f32.min(sr_eff * 0.45),
+            0.85,
+            0.0,
+        );
+
+        let mut lp2 = Biquad::new();
+        lp2.set(
+            BiquadKind::LowPass,
+            sr_eff,
+            5600.0_f32.min(sr_eff * 0.45),
+            0.707,
+            0.0,
+        );
+
+        for s in &mut samples {
+            let mut y = *s;
+            y = hp.process(y);
+            y = cab_thump.process(y);
+            y = box_dip.process(y);
+            y = presence.process(y);
+            y = cone_notch.process(y);
+            y = lp1.process(y);
+            y = lp2.process(y);
+            *s = y;
+        }
+
+        // Smooth fade-out over the tail to avoid any truncation discontinuity.
+        let fade = TRUNCATE_FADE_SAMPLES.min(len / 4);
+        let fade_start = len - fade;
+        for (i, s) in samples[fade_start..].iter_mut().enumerate() {
+            let t = (i + 1) as f32 / fade as f32;
+            *s *= 0.5 * (1.0 + (std::f32::consts::PI * t).cos());
+        }
+
+        // Normalize for unity gain across the core guitar midband (200..1600 Hz)
+        // so engaging the cabinet preserves nominal signal level.
+        let probe_freqs = [200.0f32, 350.0, 600.0, 1000.0, 1600.0];
+        let mut mag_sq_sum = 0.0f32;
+        for &f in &probe_freqs {
+            let w = 2.0 * std::f32::consts::PI * f / sr_eff;
+            let mut re = 0.0f32;
+            let mut im = 0.0f32;
+            for (n, &h) in samples.iter().enumerate() {
+                let angle = w * n as f32;
+                re += h * angle.cos();
+                im -= h * angle.sin();
+            }
+            mag_sq_sum += re * re + im * im;
+        }
+        let rms_mag = (mag_sq_sum / probe_freqs.len() as f32).sqrt().max(1e-6);
+        let g = 1.0 / rms_mag;
         for s in &mut samples {
             *s *= g;
         }
+
         Self {
             samples,
-            sample_rate: sr,
+            sample_rate: sr_clamped,
             name: "Built-in 1x12 (synthetic)".into(),
         }
     }
@@ -253,5 +322,13 @@ mod tests {
         assert_eq!(source.samples.len(), 8192);
         assert_eq!(source.samples[6000], 1.0);
         assert_eq!(source.samples[1], 0.0);
+    }
+
+    #[test]
+    fn builtin_default_clamps_low_sample_rate_metadata() {
+        let ir = IrData::builtin_default(0);
+        assert_eq!(ir.sample_rate, 8_000);
+        assert!(!ir.samples.is_empty());
+        assert!(ir.samples.iter().all(|s| s.is_finite()));
     }
 }

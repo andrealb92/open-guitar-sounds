@@ -2156,7 +2156,21 @@ mod tests {
     #[test]
     fn total_psu_ma_tracks_engaged_pedals() {
         let p = OgsParams::default();
-        let full = total_psu_ma(&p);
+        // Only Cab Sim (slot 6) is engaged on startup; all 6 stompboxes start bypassed.
+        let default_ma = total_psu_ma(&p);
+        assert_eq!(default_ma, BUFFER_STANDBY_MA + PEDALS[6].current_ma);
+
+        let all_on = OgsParams {
+            gd_on: BoolParam::new("Green Overdrive On", true),
+            as_on: BoolParam::new("Amber Distortion On", true),
+            ch_on: BoolParam::new("Blue Chorus On", true),
+            ph_on: BoolParam::new("90 Phase On", true),
+            ad_on: BoolParam::new("Analog Delay 2 On", true),
+            dd_on: BoolParam::new("Digital Delay 3 On", true),
+            cab_on: BoolParam::new("Cab Sim On", true),
+            ..OgsParams::default()
+        };
+        let full = total_psu_ma(&all_on);
         let expected: u16 = BUFFER_STANDBY_MA + PEDALS.iter().map(|s| s.current_ma).sum::<u16>();
         assert_eq!(full, expected);
         assert!(full < PSU_MAX_MA);

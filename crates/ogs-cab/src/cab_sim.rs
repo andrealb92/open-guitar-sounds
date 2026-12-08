@@ -256,19 +256,19 @@ impl CabSim {
     /// they can add their own (for example smoothed) output gain.
     pub fn update_filters(&mut self) {
         let sr = self.sr;
-        let low_db = (self.low - 0.5) * 12.0;
-        let mid_db = (self.mid - 0.5) * 12.0;
-        let high_db = (self.high - 0.5) * 12.0;
-        let pres_db = (self.presence - 0.5) * 10.0;
+        let low_db = (self.low - 0.5) * 18.0;
+        let mid_db = (self.mid - 0.5) * 18.0;
+        let high_db = (self.high - 0.5) * 18.0;
+        let pres_db = (self.presence - 0.5) * 16.0;
         self.low_shelf
-            .set(BiquadKind::LowShelf, sr, 120.0, 0.707, low_db);
-        self.mid_peak.set(BiquadKind::Peak, sr, 800.0, 0.8, mid_db);
+            .set(BiquadKind::LowShelf, sr, 130.0, 0.707, low_db);
+        self.mid_peak.set(BiquadKind::Peak, sr, 750.0, 0.85, mid_db);
         self.high_shelf
-            .set(BiquadKind::HighShelf, sr, 2500.0, 0.707, high_db);
+            .set(BiquadKind::HighShelf, sr, 2000.0, 0.707, high_db);
         self.presence_shelf
-            .set(BiquadKind::HighShelf, sr, 5000.0, 0.707, pres_db);
-        self.hp.set(BiquadKind::HighPass, sr, 70.0, 0.707, 0.0);
-        self.lp.set(BiquadKind::LowPass, sr, 9000.0, 0.707, 0.0);
+            .set(BiquadKind::HighShelf, sr, 3200.0, 0.707, pres_db);
+        self.hp.set(BiquadKind::HighPass, sr, 65.0, 0.707, 0.0);
+        self.lp.set(BiquadKind::LowPass, sr, 8500.0, 0.707, 0.0);
     }
 
     #[inline]
@@ -529,5 +529,72 @@ mod tests {
             name: "v".to_string(),
         };
         assert!(PreparedIr::new(&valid, 0).is_err());
+    }
+
+    fn cab_sine_gain(cab: &mut CabSim, freq: f32) -> f32 {
+        cab.reset();
+        let sr = cab.sr;
+        let n = (sr * 0.2) as usize;
+        let skip = n / 2;
+        let mut buf: Vec<f32> = (0..n)
+            .map(|i| 0.2 * (2.0 * std::f32::consts::PI * freq * i as f32 / sr).sin())
+            .collect();
+        let in_sq: f64 = buf[skip..].iter().map(|&v| (v as f64) * (v as f64)).sum();
+        cab.process(&mut buf);
+        let out_sq: f64 = buf[skip..].iter().map(|&v| (v as f64) * (v as f64)).sum();
+        (out_sq / in_sq.max(1e-12)).sqrt() as f32
+    }
+
+    #[test]
+    fn builtin_cab_has_unity_midband_and_rolls_off_fizz() {
+        let mut cab = CabSim::default();
+        cab.prepare(48_000.0);
+
+        let mid = cab_sine_gain(&mut cab, 600.0);
+        let fizz = cab_sine_gain(&mut cab, 8_000.0);
+        assert!(
+            (0.6..1.5).contains(&mid),
+            "built-in cab midband gain should be near unity, got {mid}"
+        );
+        let rolloff_db = 20.0 * (fizz / mid.max(1e-9)).log10();
+        assert!(
+            rolloff_db < -12.0,
+            "built-in cab must roll off 8 kHz fizz by > 12 dB, got {rolloff_db:.1} dB"
+        );
+    }
+
+    #[test]
+    fn cab_eq_knobs_shape_their_target_bands() {
+        let mut cab = CabSim::default();
+        cab.prepare(48_000.0);
+
+        cab.low = 0.0;
+        let low_cut = cab_sine_gain(&mut cab, 100.0);
+        cab.low = 1.0;
+        let low_boost = cab_sine_gain(&mut cab, 100.0);
+        assert!(
+            low_boost > low_cut * 2.5,
+            "low knob too weak: {low_cut} -> {low_boost}"
+        );
+
+        cab.low = 0.5;
+        cab.mid = 0.0;
+        let mid_cut = cab_sine_gain(&mut cab, 750.0);
+        cab.mid = 1.0;
+        let mid_boost = cab_sine_gain(&mut cab, 750.0);
+        assert!(
+            mid_boost > mid_cut * 2.5,
+            "mid knob too weak: {mid_cut} -> {mid_boost}"
+        );
+
+        cab.mid = 0.5;
+        cab.high = 0.0;
+        let high_cut = cab_sine_gain(&mut cab, 2500.0);
+        cab.high = 1.0;
+        let high_boost = cab_sine_gain(&mut cab, 2500.0);
+        assert!(
+            high_boost > high_cut * 2.5,
+            "high knob too weak: {high_cut} -> {high_boost}"
+        );
     }
 }

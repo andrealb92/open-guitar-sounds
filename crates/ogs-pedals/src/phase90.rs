@@ -33,7 +33,8 @@ impl AllPass1 {
     fn set_freq(&mut self, sr: f32, freq: f32) {
         let f = freq.clamp(20.0, sr * 0.45);
         let t = (PI * f / sr).tan();
-        self.a = (1.0 - t) / (1.0 + t);
+        // Pole at z = +((1 - t) / (1 + t)) puts the -90 deg phase shift at `f`.
+        self.a = (t - 1.0) / (t + 1.0);
     }
     #[inline]
     fn process(&mut self, x: f32) -> f32 {
@@ -67,10 +68,17 @@ impl Default for Phase90 {
             stages: Default::default(),
             lfo,
             fb: 0.0,
-            feedback: 0.0, // classic phase 90 has no feedback knob; keep subtle
+            feedback: 0.45, // classic internal Phase 90 resonance
             dc: DcBlock::new(),
             wet_lp: OnePoleLp::new(),
         }
+    }
+}
+
+impl Phase90 {
+    /// LFO sweep rate in Hz (exponential taper matching the single-knob Phase 90).
+    fn speed_hz(speed: f32) -> f32 {
+        0.12 * 60.0f32.powf(speed)
     }
 }
 
@@ -81,7 +89,7 @@ impl Pedal for Phase90 {
     fn prepare(&mut self, sample_rate: f32, _max_block: usize) {
         self.sr = sample_rate;
         self.lfo.prepare(sample_rate);
-        self.lfo.set_freq(0.2 + self.speed * 6.0);
+        self.lfo.set_freq(Self::speed_hz(self.speed));
         self.dc.set_sample_rate(sample_rate);
         self.wet_lp.set_cutoff(sample_rate, 12000.0);
     }
@@ -96,8 +104,8 @@ impl Pedal for Phase90 {
     }
     fn process(&mut self, buffer: &mut [f32]) {
         let sr = self.sr;
-        let min_f = 200.0f32;
-        let max_f = 1800.0f32;
+        let min_f = 180.0f32;
+        let max_f = 2200.0f32;
         for s in buffer.iter_mut() {
             let l = self.lfo.next_unipolar(); // 0..1
                                               // map LFO to frequency sweep (log-ish)
@@ -112,8 +120,8 @@ impl Pedal for Phase90 {
             }
             self.fb = x.clamp(-2.0, 2.0);
             let wet = self.wet_lp.process(x);
-            // Phase 90 mixes dry + phase-shifted equally
-            let out = (*s + wet) * 0.5;
+            // Mix dry + phase-shifted with slight makeup for notch energy loss.
+            let out = (*s + wet) * 0.62;
             *s = self.dc.process(out);
         }
     }
@@ -121,7 +129,7 @@ impl Pedal for Phase90 {
         let v = clamp(value, 0.0, 1.0);
         if id == "speed" {
             self.speed = v;
-            self.lfo.set_freq(0.1 + v * 8.0);
+            self.lfo.set_freq(Self::speed_hz(v));
         }
     }
     fn get_param(&self, id: &str) -> f32 {

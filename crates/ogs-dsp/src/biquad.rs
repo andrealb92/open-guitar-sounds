@@ -43,17 +43,17 @@ impl BiquadCoeffs {
 
         let (b0, b1, b2, a0, a1, a2) = match kind {
             BiquadKind::LowPass => (
+                (1.0 - cos) * 0.5,
                 1.0 - cos,
-                2.0 * (1.0 - cos),
-                1.0 - cos,
+                (1.0 - cos) * 0.5,
                 1.0 + alpha,
                 -2.0 * cos,
                 1.0 - alpha,
             ),
             BiquadKind::HighPass => (
-                1.0 + cos,
-                -2.0 * (1.0 + cos),
-                1.0 + cos,
+                (1.0 + cos) * 0.5,
+                -(1.0 + cos),
+                (1.0 + cos) * 0.5,
                 1.0 + alpha,
                 -2.0 * cos,
                 1.0 - alpha,
@@ -71,9 +71,9 @@ impl BiquadCoeffs {
             BiquadKind::LowShelf => {
                 let sa = 2.0 * a.sqrt() * alpha;
                 (
-                    (a + 1.0) - (a - 1.0) * cos + sa,
-                    2.0 * ((a - 1.0) - (a + 1.0) * cos),
-                    (a + 1.0) - (a - 1.0) * cos - sa,
+                    a * ((a + 1.0) - (a - 1.0) * cos + sa),
+                    2.0 * a * ((a - 1.0) - (a + 1.0) * cos),
+                    a * ((a + 1.0) - (a - 1.0) * cos - sa),
                     (a + 1.0) + (a - 1.0) * cos + sa,
                     -2.0 * ((a - 1.0) + (a + 1.0) * cos),
                     (a + 1.0) + (a - 1.0) * cos - sa,
@@ -82,9 +82,9 @@ impl BiquadCoeffs {
             BiquadKind::HighShelf => {
                 let sa = 2.0 * a.sqrt() * alpha;
                 (
-                    (a + 1.0) + (a - 1.0) * cos + sa,
-                    -2.0 * ((a - 1.0) + (a + 1.0) * cos),
-                    (a + 1.0) + (a - 1.0) * cos - sa,
+                    a * ((a + 1.0) + (a - 1.0) * cos + sa),
+                    -2.0 * a * ((a - 1.0) + (a + 1.0) * cos),
+                    a * ((a + 1.0) + (a - 1.0) * cos - sa),
                     (a + 1.0) - (a - 1.0) * cos + sa,
                     2.0 * ((a - 1.0) - (a + 1.0) * cos),
                     (a + 1.0) - (a - 1.0) * cos - sa,

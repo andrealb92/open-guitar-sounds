@@ -1,46 +1,47 @@
 use crate::util::fast_tanh;
 
-/// Antiparallel diode clipper (silicon-like) using Shockley equation solve.
-/// `drive` scales input, output is clipped voltage.
+/// Solve `y + k * sinh(y / vt) = a` with Newton's method from an analytic
+/// asymptotic seed so convergence is exact across the full drive range.
 #[inline]
-pub fn diode_pair_clip(x: f32, drive: f32) -> f32 {
-    let a = x * drive;
-    // normalized Shockley-ish: soft knee around ~0.6V equivalent
-    // Use Newton solve on: y + k*sinh(y/vt_n) = a
-    let vt = 0.12; // normalized thermal-ish for musical response
-    let k = 0.15;
-    let mut y = (a / (1.0 + a.abs())).clamp(-2.0, 2.0);
-    for _ in 0..5 {
-        let e = (y / vt).clamp(-10.0, 10.0);
+fn solve_diode(a: f32, vt: f32, k: f32) -> f32 {
+    let a = a.clamp(-1.0e4, 1.0e4);
+    let abs_a = a.abs();
+    if abs_a < 1.0e-9 {
+        return a / (1.0 + k / vt);
+    }
+    let small = abs_a / (1.0 + k / vt);
+    let large = vt * (abs_a / k).asinh();
+    let mut y = a.signum() * small.min(large);
+    let inv_vt = 1.0 / vt;
+    for _ in 0..4 {
+        let e = (y * inv_vt).clamp(-14.0, 14.0);
         let f = y + k * e.sinh() - a;
-        let df = 1.0 + k * e.cosh() / vt;
+        let df = 1.0 + k * e.cosh() * inv_vt;
         y -= f / df;
     }
     y
 }
 
-/// Asymmetric soft clip (TS-style): one direction clips harder.
+/// Antiparallel diode clipper (silicon-like) using Shockley equation solve.
+/// `drive` scales input, output is clipped voltage.
+#[inline]
+pub fn diode_pair_clip(x: f32, drive: f32) -> f32 {
+    let a = x * drive;
+    // Matched k/vt = 1 gives smooth small-signal slope (0.5) and a crisp
+    // silicon diode knee around ~0.35..0.55.
+    solve_diode(a, 0.08, 0.08)
+}
+
+/// Asymmetric soft clip (TS-style): one polarity saturates earlier than the
+/// other while keeping a matched slope through zero (no crossover kink).
 #[inline]
 pub fn asymmetric_diode_clip(x: f32, drive: f32) -> f32 {
     let a = x * drive;
-    let vt_pos = 0.10;
-    let vt_neg = 0.14; // slight asymmetry
-    let k = 0.12;
-    let mut y = (a / (1.0 + a.abs())).clamp(-2.0, 2.0);
-    for _ in 0..5 {
-        if y >= 0.0 {
-            let e = (y / vt_pos).clamp(-10.0, 10.0);
-            let f = y + k * e.sinh() - a;
-            let df = 1.0 + k * e.cosh() / vt_pos;
-            y -= f / df;
-        } else {
-            let e = (y / vt_neg).clamp(-10.0, 10.0);
-            let f = y + k * e.sinh() - a;
-            let df = 1.0 + k * e.cosh() / vt_neg;
-            y -= f / df;
-        }
+    if a >= 0.0 {
+        solve_diode(a, 0.11, 0.11)
+    } else {
+        solve_diode(a, 0.15, 0.15)
     }
-    y
 }
 
 /// Soft saturation for preamp stages.

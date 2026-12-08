@@ -38,7 +38,7 @@ const TUNING: [i32; 6] = [40, 45, 50, 55, 59, 64];
 
 /// Output gain of the synth. Puts the loudest patterns around -8 dBFS, close
 /// to a real guitar DI, so the drive pedals behave as they would live.
-const SYNTH_GAIN: f32 = 0.065;
+const SYNTH_GAIN: f32 = 0.26;
 
 /// Longest WAV clip kept in memory, in seconds; longer files are truncated.
 pub const MAX_CLIP_SECONDS: f32 = 300.0;

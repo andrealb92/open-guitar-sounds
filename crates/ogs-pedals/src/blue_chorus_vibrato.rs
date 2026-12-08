@@ -98,6 +98,11 @@ impl Default for BlueChorusVibrato {
 }
 
 impl BlueChorusVibrato {
+    /// LFO rate in Hz (exponential taper so slow chorus rates have fine control).
+    fn rate_hz(rate: f32) -> f32 {
+        0.15 * 35.0f32.powf(rate)
+    }
+
     fn update_targets(&mut self) {
         self.depth_sm.set_target(self.depth);
         self.level_sm.set_target(self.level);
@@ -118,7 +123,7 @@ impl Pedal for BlueChorusVibrato {
         let max = ((sample_rate * 0.05) as usize).max(256); // 50ms
         self.delay = DelayLine::new(max);
         self.lfo.prepare(sample_rate);
-        self.lfo.set_freq(0.2 + self.rate * 5.0);
+        self.lfo.set_freq(Self::rate_hz(self.rate));
         // BBD-ish pre/de-emphasis
         self.pre_emph
             .set(BiquadKind::HighShelf, sample_rate, 1200.0, 0.707, 6.0);
@@ -156,7 +161,7 @@ impl Pedal for BlueChorusVibrato {
         let depth_scale_ms = if self.vibrato { 3.5 } else { 2.5 };
         let base = base_ms * 0.001 * sr;
         let depth_scale = depth_scale_ms * 0.001 * sr;
-        self.lfo.set_freq(0.2 + self.rate * 5.0);
+        self.lfo.set_freq(Self::rate_hz(self.rate));
         for s in buffer.iter_mut() {
             let inp = *s;
             let depth = depth_scale * self.depth_sm.next();
@@ -177,8 +182,8 @@ impl Pedal for BlueChorusVibrato {
             let out = if self.vibrato {
                 wet * level
             } else {
-                // chorus: dry + modulated
-                inp * (0.8) + wet * (0.8 * level)
+                // chorus: dry + modulated (unity perceived level at default mix)
+                inp * 0.85 + wet * (0.85 * level)
             };
             *s = clamp(out, -1.5, 1.5);
         }
@@ -188,7 +193,7 @@ impl Pedal for BlueChorusVibrato {
         match id {
             "rate" => {
                 self.rate = v;
-                self.lfo.set_freq(0.2 + v * 5.0);
+                self.lfo.set_freq(Self::rate_hz(v));
             }
             "depth" => self.depth = v,
             "level" => self.level = v,
