@@ -1151,8 +1151,8 @@ impl View for Plate {
             return;
         }
         let p = &self.palette;
-        // Draw in design units (204 x 280) and let the canvas scale everything to the real
-        // widget bounds, so line weights and hardware details stay proportional at any zoom.
+        // Draw in the enclosure's real millimetre coordinates and let the canvas scale everything
+        // to the widget bounds, so line weights and hardware details stay proportional at any zoom.
         canvas.save();
         canvas.translate(b.x, b.y);
         canvas.scale(b.w / self.design_w, b.h / self.design_h);

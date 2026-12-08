@@ -32,7 +32,9 @@ The UI can display generic names, inspired-by names, or both. No manufacturer lo
   toggle labels, the `MIDI <` / `MIDI >` navigation labels, the Name Mode values (`Generic`,
   `Inspired`, `Both`), the native file-dialog filter (`Open Guitar Sounds Board`) and the pedal
   faceplate silkscreen (`CHECK`, `OUTPUT`, `INPUT`, `REPEAT RATE`, `NORMAL/EFFECT`,
-  `VIBRATO/CHORUS`, `HOLD`), which reproduces the original hardware print.
+  `VIBRATO/CHORUS`, `HOLD`) and the stamped model names (`OVERDRIVE`, `DISTORTION`,
+  `CHORUS ENSEMBLE`, `DIGITAL DELAY`, `ANALOG DELAY`, `CAB SIM`), which reproduce the original
+  hardware print.
 - Input and output gain with peak/RMS meters. Peak meters release by time (to 1/e in about 300 ms),
   so the fall time does not depend on the host block size; resetting the plugin clears the meters.
 - Preset save/load in the portable `*.ogsboard` format, shared between the standalone app and the plugin.

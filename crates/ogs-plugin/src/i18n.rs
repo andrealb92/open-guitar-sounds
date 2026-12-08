@@ -323,14 +323,6 @@ const STRINGS: &[(&str, [&str; 3])] = &[
         ["Isolated Power", "Fonte Isolada", "Fuente Aislada"],
     ),
     ("dc_cables", ["9V Wires", "Cabos 9V", "Cables 9V"]),
-    (
-        "midi_hint",
-        [
-            "CC60-66 bypass · CC20/21 gain · PC preset",
-            "CC60-66 bypass · CC20/21 ganho · PC preset",
-            "CC60-66 bypass · CC20/21 ganancia · PC preset",
-        ],
-    ),
 ];
 
 /// Translate a UI key into the given language.

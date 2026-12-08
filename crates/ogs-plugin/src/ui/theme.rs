@@ -3,8 +3,8 @@
 /// Physical enclosure silhouette of a stompbox.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EnclosureStyle {
-    /// Classic green overdrive enclosure (TS-808/TS9 silhouette): beveled cast body, dark mid band,
-    /// wide rectangular rubber stomp pad.
+    /// Classic green overdrive enclosure (TS-808/TS9 silhouette): stepped cast body and a large
+    /// square chrome stomp switch.
     TubeOverdrive,
     /// Classic Japanese compact stompbox (DS-1 / DM-2 silhouette): stepped upper control
     /// deck, side jack nuts, hinged black rubber treadle pad with bottom thumbscrew.

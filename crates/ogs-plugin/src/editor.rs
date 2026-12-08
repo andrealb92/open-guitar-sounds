@@ -2774,8 +2774,9 @@ fn io_patchbay<F, R, P, T>(
 fn power_column(cx: &mut Context, lang: i32, layout: &BoardLayout) {
     let psu = layout.psu;
     let gap = mm(4.0);
-    let psu_h = (psu.h * 0.58).max(80.0);
-    let midi_h = (psu.h - psu_h - gap).max(60.0);
+    // Keep enough room for the three MIDI rows (title, target box, buttons) at any row height.
+    let midi_h = (psu.h * 0.40).clamp(88.0, 100.0);
+    let psu_h = (psu.h - midi_h - gap).max(80.0);
     VStack::new(cx, |cx| {
         psu_brick(cx, lang, psu.w, psu_h);
         midi_module(cx, lang, psu.w, midi_h);
@@ -2893,14 +2894,14 @@ fn midi_module(cx: &mut Context, lang: i32, w: f32, h: f32) {
             .class("btn")
             .width(Stretch(1.0));
         })
-        .height(Pixels(24.0))
+        .height(Pixels(28.0))
         .col_between(Pixels(6.0));
     })
     .class("card")
     .width(Pixels(w))
     .height(Pixels(h))
-    .child_space(Pixels(8.0))
-    .row_between(Pixels(6.0));
+    .child_space(Pixels(5.0))
+    .row_between(Pixels(3.0));
 }
 
 fn footer(cx: &mut Context, lang: i32) {

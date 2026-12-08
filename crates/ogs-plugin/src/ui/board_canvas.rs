@@ -26,8 +26,9 @@ pub const STRIP_H: f32 = 14.0;
 pub const PSU_COL_MM: f32 = 150.0;
 /// Width of the isolated power supply / MIDI column, in logical pixels.
 pub const PSU_COL_W: f32 = PSU_COL_MM * PX_PER_MM;
-/// Widest possible row: the CE-1 plus the three widest compact pedals and their gaps.
-pub const MAX_ROW_MM: f32 = 578.0;
+/// Widest possible row: the CE-1 plus the three widest compact pedals and their gaps
+/// (260 + 94 + 73 + 73 + 3 * 24 = 572 mm). A unit test keeps this in sync with `PEDALS`.
+pub const MAX_ROW_MM: f32 = 572.0;
 
 /// Total logical width of the pedalboard deck. Fixed so reordering never resizes the board.
 pub const DECK_W: f32 = DECK_PAD_X * 2.0 + MAX_ROW_MM * PX_PER_MM;
@@ -233,11 +234,11 @@ impl<L: Lens<Target = DeckVisualState>> View for PedalboardDeck<L> {
         let st = self.state.get(cx);
         let layout = compute_layout(&st.order);
 
-        draw_board_frame(canvas, b, &layout);
+        draw_board_frame(canvas, b);
 
         // 9V DC harness first, so audio patch cables sit cleanly on top of the DC wires.
         if st.show_dc_cables {
-            draw_dc_power_harness(canvas, b, &layout, &st.order, &st.slot_active);
+            draw_dc_power_harness(canvas, b, &layout, &st.slot_active);
         }
 
         if st.cable_routing != CableRouting::Off {
@@ -304,7 +305,7 @@ impl<L: Lens<Target = DeckVisualState>> View for PatchCableOverlay<L> {
     }
 }
 
-fn draw_board_frame(canvas: &mut Canvas, b: BoundingBox, layout: &BoardLayout) {
+fn draw_board_frame(canvas: &mut Canvas, b: BoundingBox) {
     let radius = 12.0;
 
     // Soft floor shadow under the board.
@@ -416,9 +417,6 @@ fn draw_board_frame(canvas: &mut Canvas, b: BoundingBox, layout: &BoardLayout) {
     for (sx, sy) in screws {
         draw_frame_screw(canvas, sx, sy, 4.2);
     }
-
-    // Keep the layout referenced for future rail/screw alignment needs.
-    let _ = layout;
 }
 
 /// Recessed Phillips screw head set into the aluminium frame.
@@ -455,7 +453,6 @@ fn draw_dc_power_harness(
     canvas: &mut Canvas,
     b: BoundingBox,
     layout: &BoardLayout,
-    order: &[usize; 7],
     slot_active: &[bool; 7],
 ) {
     let psu = layout.psu;
@@ -510,9 +507,6 @@ fn draw_dc_power_harness(
         rim.set_line_width(0.9);
         canvas.stroke_path(&plug, &rim);
     }
-
-    // Keep the order array referenced so the signature documents its role in cable routing.
-    let _ = order;
 }
 
 /// Input cable and the short patch loops between adjacent pedals in each row.
@@ -1085,6 +1079,10 @@ mod tests {
     use super::*;
     use ogs_core::board::index_to_order7;
 
+    fn overlaps(a: Rect, b: Rect) -> bool {
+        a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+    }
+
     #[test]
     fn layout_uses_real_relative_sizes() {
         let order = index_to_order7(0);
@@ -1113,5 +1111,84 @@ mod tests {
         }
         // Outside the deck returns None.
         assert_eq!(pedal_at_point(&layout, -10.0, -10.0), None);
+    }
+
+    #[test]
+    fn deck_constants_cover_every_real_row() {
+        let mut widths: Vec<f32> = PEDALS.iter().map(|p| p.width_mm).collect();
+        widths.sort_by(|a, b| b.partial_cmp(a).unwrap());
+        let widest = widths[..4].iter().sum::<f32>() + 3.0 * PEDAL_GAP_MM;
+        assert!(
+            widest <= MAX_ROW_MM + 0.01,
+            "MAX_ROW_MM={MAX_ROW_MM} < widest real row {widest}"
+        );
+        assert!(
+            MAX_ROW_MM - widest < 1.0,
+            "MAX_ROW_MM should be the tight real maximum"
+        );
+
+        let mut depths: Vec<f32> = PEDALS.iter().map(|p| p.depth_mm).collect();
+        depths.sort_by(|a, b| b.partial_cmp(a).unwrap());
+        let real_rows = depths[0] + depths[1];
+        let deck_rows = (DECK_H - DECK_PAD_Y * 2.0 - 2.0 * STRIP_H - ROW_GAP) / PX_PER_MM;
+        assert!(
+            (deck_rows - real_rows).abs() < 0.01,
+            "DECK_H rows {deck_rows} mm do not match the two deepest pedals {real_rows} mm"
+        );
+    }
+
+    #[test]
+    fn every_chain_order_fits_and_never_overlaps() {
+        for index in 0..5040 {
+            let order = index_to_order7(index);
+            let layout = compute_layout(&order);
+            for (pos, r) in layout.pedals.iter().enumerate() {
+                assert!(
+                    r.x >= 0.0 && r.y >= 0.0,
+                    "pedal {pos} starts outside the deck for order {index}"
+                );
+                assert!(
+                    r.x + r.w <= DECK_W + 0.01 && r.y + r.h <= DECK_H + 0.01,
+                    "pedal {pos} overflows the deck for order {index}"
+                );
+            }
+            let psu = layout.psu;
+            assert!(
+                psu.x >= 0.0
+                    && psu.y >= 0.0
+                    && psu.x + psu.w <= DECK_W + 0.01
+                    && psu.y + psu.h <= DECK_H + 0.01,
+                "PSU overflows the deck for order {index}"
+            );
+            for i in 0..7 {
+                for j in (i + 1)..7 {
+                    assert!(
+                        !overlaps(layout.pedals[i], layout.pedals[j]),
+                        "pedals {i} and {j} overlap for order {index}"
+                    );
+                }
+                assert!(
+                    !overlaps(layout.pedals[i], psu),
+                    "pedal {i} overlaps the PSU for order {index}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scaled_hit_testing_works_for_a_reordered_chain() {
+        let order = [2usize, 0, 1, 3, 4, 5, 6];
+        let layout = compute_layout(&order);
+        let bounds = (37.0, 11.0, 900.0, 640.0);
+        for (pos, r) in layout.pedals.iter().enumerate() {
+            let (cx, cy) = r.center();
+            let px = bounds.0 + cx / DECK_W * bounds.2;
+            let py = bounds.1 + cy / DECK_H * bounds.3;
+            assert_eq!(
+                pedal_at_scaled_point(bounds, px, py, &order),
+                Some(pos),
+                "scaled center of position {pos} did not hit itself"
+            );
+        }
     }
 }
