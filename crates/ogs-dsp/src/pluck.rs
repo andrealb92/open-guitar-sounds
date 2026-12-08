@@ -14,7 +14,9 @@
 pub const MIN_FREQ_HZ: f32 = 60.0;
 
 /// Pick position as a fraction of the string length, measured from the bridge.
-const PICK_POSITION: f32 = 0.13;
+const PICK_POSITION: f32 = 0.14;
+/// Magnetic pickup position as a fraction of the string length (neck/middle sweet spot).
+const PICKUP_POSITION: f32 = 0.24;
 
 /// Small, fast, deterministic noise source (xorshift32).
 #[derive(Debug, Clone, Copy)]
@@ -59,11 +61,14 @@ pub struct PluckStyle {
 pub struct PluckedString {
     buf: Vec<f32>,
     write: usize,
-    /// Fractional read delay, in samples: one period minus the half sample of
-    /// the loop filter and the one sample between the write and the read.
+    /// Fractional read delay, in samples: one period minus the 1-sample symmetric
+    /// loop filter delay and the 1-sample offset between write and read.
     delay: f32,
     loss: f32,
-    last: f32,
+    /// Symmetric 3-tap FIR damping weight in `[0, 1]` (exact 1.0-sample group delay).
+    damp_weight: f32,
+    last1: f32,
+    last2: f32,
     sample_rate: f32,
     freq: f32,
     pending: Option<PendingPluck>,
@@ -91,7 +96,9 @@ impl PluckedString {
             write: 0,
             delay: 0.0,
             loss: 0.0,
-            last: 0.0,
+            damp_weight: 0.65,
+            last1: 0.0,
+            last2: 0.0,
             sample_rate: 48_000.0,
             freq: 0.0,
             pending: None,
@@ -106,7 +113,7 @@ impl PluckedString {
             48_000.0
         };
         self.sample_rate = sr;
-        let len = (sr / MIN_FREQ_HZ).ceil() as usize + 4;
+        let len = (sr / MIN_FREQ_HZ).ceil() as usize + 6;
         self.buf = vec![0.0; len];
         self.reset();
     }
@@ -117,7 +124,9 @@ impl PluckedString {
         self.write = 0;
         self.delay = 0.0;
         self.loss = 0.0;
-        self.last = 0.0;
+        self.damp_weight = 0.65;
+        self.last1 = 0.0;
+        self.last2 = 0.0;
         self.freq = 0.0;
         self.pending = None;
     }
@@ -144,56 +153,89 @@ impl PluckedString {
     /// Plucks now. `noise` supplies the excitation, so a fixed seed renders the
     /// same audio every time.
     pub fn pluck(&mut self, freq: f32, velocity: f32, style: PluckStyle, noise: &mut Noise) {
-        if self.buf.len() < 4 || !freq.is_finite() || freq <= 0.0 {
+        if self.buf.len() < 6 || !freq.is_finite() || freq <= 0.0 {
             return;
         }
-        let max_delay = (self.buf.len() - 3) as f32;
+        let max_delay = (self.buf.len() - 4) as f32;
         let freq = freq.max(self.sample_rate / max_delay);
         self.freq = freq;
-        self.delay = (self.sample_rate / freq - 1.5).clamp(1.0, max_delay);
+        // Total loop delay = fractional read `delay` + 1.0 (write-to-read) + 1.0 (symmetric 3-tap FIR).
+        self.delay = (self.sample_rate / freq - 2.0).clamp(1.0, max_delay);
         let t60 = style.t60.max(0.005) * (82.4 / freq).powf(0.25);
         self.loss = loop_gain(freq, t60);
-        self.last = 0.0;
+        // Stronger HF damping on palm mutes and wound bass strings, lighter on plain treble strings.
+        let bright = style.brightness.clamp(0.0, 1.0);
+        let string_warmth = (180.0 / freq).clamp(0.45, 1.0);
+        self.damp_weight = ((1.0 - 0.55 * bright) * string_warmth + 0.25).clamp(0.2, 0.98);
+        self.last1 = 0.0;
+        self.last2 = 0.0;
 
-        // Fill one period behind the write head with lowpassed noise.
-        let period = (self.delay.ceil() as usize + 2).min(self.buf.len() - 1);
+        // Fill one period behind the write head with two-pole smoothed pick excitation.
+        let period = (self.delay.ceil() as usize + 3).min(self.buf.len() - 1);
         let velocity = if velocity.is_finite() {
             velocity.clamp(0.0, 1.0)
         } else {
             0.0
         };
-        let brightness = (style.brightness * (0.6 + 0.4 * velocity)).clamp(0.0, 1.0);
-        let smooth = 0.92 - 0.82 * brightness;
+        let brightness = (bright * (0.55 + 0.45 * velocity)).clamp(0.0, 1.0);
+        let smooth = 0.96 - 0.68 * brightness;
         let len = self.buf.len();
-        let mut lp = 0.0;
+        let mut lp1 = 0.0;
+        let mut lp2 = 0.0;
         let mut mean = 0.0;
         for i in 0..period {
-            lp += (noise.next_bipolar() - lp) * (1.0 - smooth);
+            lp1 += (noise.next_bipolar() - lp1) * (1.0 - smooth);
+            lp2 += (lp1 - lp2) * (1.0 - smooth * 0.85);
             let idx = (self.write + len - period + i) % len;
-            self.buf[idx] = lp;
-            mean += lp;
+            // Blend softly with a fraction of residual string motion so re-strums never click.
+            let prev = self.buf[idx] * 0.18;
+            let v = lp2 + prev;
+            self.buf[idx] = v;
+            mean += v;
         }
         mean /= period as f32;
+
         // Pick position comb: subtract a delayed copy. Walk backwards so each
         // read still sees the unmodified sample.
-        let offset = ((period as f32 * PICK_POSITION) as usize).max(1);
-        let mut peak = 0.0f32;
+        let pick_offset = ((period as f32 * PICK_POSITION) as usize).max(1);
         for i in (0..period).rev() {
             let idx = (self.write + len - period + i) % len;
-            let earlier = if i >= offset {
-                self.buf[(self.write + len - period + i - offset) % len] - mean
+            let earlier = if i >= pick_offset {
+                self.buf[(self.write + len - period + i - pick_offset) % len] - mean
             } else {
                 0.0
             };
-            let v = self.buf[idx] - mean - earlier;
+            self.buf[idx] = self.buf[idx] - mean - earlier;
+        }
+
+        // Magnetic pickup aperture & position comb: adds authentic electric guitar
+        // hollow woody midrange character.
+        let pickup_offset = ((period as f32 * PICKUP_POSITION) as usize).max(1);
+        let mut peak = 0.0f32;
+        for i in (0..period).rev() {
+            let idx = (self.write + len - period + i) % len;
+            let earlier = if i >= pickup_offset {
+                self.buf[(self.write + len - period + i - pickup_offset) % len]
+            } else {
+                0.0
+            };
+            let v = self.buf[idx] - 0.55 * earlier;
             self.buf[idx] = v;
             peak = peak.max(v.abs());
         }
+
+        // Gentle short attack taper on the very start of the period to avoid hard pick clicks.
+        let ramp = ((self.sample_rate * 0.0008) as usize).clamp(4, period / 4 + 1);
         if peak > 0.0 {
             let scale = velocity / peak;
             for i in 0..period {
                 let idx = (self.write + len - period + i) % len;
-                self.buf[idx] *= scale;
+                let env = if i < ramp {
+                    (i + 1) as f32 / ramp as f32
+                } else {
+                    1.0
+                };
+                self.buf[idx] *= scale * env;
             }
         }
     }
@@ -211,7 +253,7 @@ impl PluckedString {
             }
         }
         let len = self.buf.len();
-        if len < 4 || self.freq <= 0.0 {
+        if len < 6 || self.freq <= 0.0 {
             return 0.0;
         }
         let d = self.delay;
@@ -220,8 +262,12 @@ impl PluckedString {
         let a = self.buf[(self.write + len - 1 - i) % len];
         let b = self.buf[(self.write + len - 2 - i) % len];
         let out = a + (b - a) * frac;
-        let fed = self.loss * 0.5 * (out + self.last);
-        self.last = out;
+        // Symmetric 3-tap FIR lowpass: exact 1.0-sample group delay at all frequencies.
+        let w = 0.25 * self.damp_weight;
+        let filtered = w * out + (1.0 - 2.0 * w) * self.last1 + w * self.last2;
+        let fed = self.loss * filtered;
+        self.last2 = self.last1;
+        self.last1 = out;
         // Flush denormals once the string has died out.
         self.buf[self.write] = if fed.abs() < 1.0e-20 { 0.0 } else { fed };
         self.write = (self.write + 1) % len;

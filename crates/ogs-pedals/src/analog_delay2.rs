@@ -4,7 +4,7 @@ use ogs_dsp::compander::{Compander, CompanderMode};
 use ogs_dsp::delay_line::DelayLine;
 use ogs_dsp::lfo::{Lfo, LfoShape};
 use ogs_dsp::smoother::Smoother;
-use ogs_dsp::util::{clamp, DcBlock, OnePoleLp};
+use ogs_dsp::util::{clamp, fast_tanh, DcBlock};
 
 static CONTROLS: &[PedalControl] = &[
     PedalControl {
@@ -59,7 +59,8 @@ pub struct AnalogDelay2 {
     delay: DelayLine,
     comp: Compander,
     exp: Compander,
-    fb_lp: OnePoleLp,
+    /// MN3005 BBD 2nd-order anti-alias / darkening lowpass.
+    fb_lp: Biquad,
     fb_hp: Biquad,
     wow: Lfo,
     dc: DcBlock,
@@ -84,7 +85,7 @@ impl Default for AnalogDelay2 {
             delay: DelayLine::new(48000), // up to 1s buffer, we'll use ~300ms
             comp: Compander::new(CompanderMode::Compress),
             exp: Compander::new(CompanderMode::Expand),
-            fb_lp: OnePoleLp::new(),
+            fb_lp: Biquad::new(),
             fb_hp: Biquad::new(),
             wow,
             dc: DcBlock::new(),
@@ -152,10 +153,11 @@ impl Pedal for AnalogDelay2 {
         self.delay = DelayLine::new(max);
         self.comp.prepare(sample_rate);
         self.exp.prepare(sample_rate);
-        // BBD bandwidth limited, warm dark repeats
-        self.fb_lp.set_cutoff(sample_rate, 2800.0);
+        // MN3005 BBD bandwidth-limited warm dark repeats (~2.4 kHz 2nd-order LPF).
+        self.fb_lp
+            .set(BiquadKind::LowPass, sample_rate, 2400.0, 0.707, 0.0);
         self.fb_hp
-            .set(BiquadKind::HighPass, sample_rate, 80.0, 0.707, 0.0);
+            .set(BiquadKind::HighPass, sample_rate, 85.0, 0.707, 0.0);
         self.wow.prepare(sample_rate);
         self.wow.set_freq(0.4);
         self.dc.set_sample_rate(sample_rate);
@@ -188,7 +190,8 @@ impl Pedal for AnalogDelay2 {
             let wet = clamp(self.exp.process(delayed), -1.5, 1.5);
             let mut fb = self.fb_lp.process(wet);
             fb = self.fb_hp.process(fb);
-            fb = clamp(fb, -1.2, 1.2);
+            // Warm BBD bucket saturation on repeats.
+            fb = fast_tanh(fb * 1.15) / 1.15;
 
             let mut to_delay = self.comp.process(inp + fb * feedback);
             to_delay = clamp(to_delay, -1.5, 1.5);

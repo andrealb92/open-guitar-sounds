@@ -215,6 +215,11 @@ label {
     font-weight: bold;
 }
 
+.check-label {
+    font-size: 7.5;
+    font-weight: bold;
+}
+
 .knob-value {
     font-size: 9;
 }

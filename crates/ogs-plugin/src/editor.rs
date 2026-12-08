@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use crate::i18n::{tr, Lang};
 use crate::params::OgsParams;
+use crate::platform_window;
 use crate::test_signal::{spawn_wav_decode, Source, WavClip, WavLoadResult, PATTERNS};
 use crate::ui;
 use crate::ui::board_canvas::{
@@ -76,6 +77,8 @@ pub struct Data {
     /// Result channel of a WAV decode running on a worker thread, polled on
     /// the tick so decoding never blocks the editor.
     wav_load: Option<crossbeam_channel::Receiver<WavLoadResult>>,
+    /// Whether the standalone OS window has been configured for native resize/maximize.
+    window_configured: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -196,6 +199,7 @@ pub enum UiMsg {
     ZoomOut,
     ZoomReset,
     ZoomIn,
+    ZoomFit,
 }
 
 impl Model for Data {
@@ -227,6 +231,18 @@ impl Model for Data {
                 // Persist the MIDI map only when it changed (learn, preset load
                 // or Program Change); the plugin also saves it on unload.
                 self.shared.save_midi_map_if_dirty();
+                // Standalone desktop mode: enable native OS border resizing and
+                // keep the Vizia scale synced after user resizes or maximize.
+                if !self.window_configured {
+                    self.window_configured =
+                        platform_window::configure_standalone_window(WINDOW_W, WINDOW_H, MIN_SCALE);
+                } else if let Some(scale) = platform_window::poll_standalone_window_scale(
+                    WINDOW_W, WINDOW_H, MIN_SCALE, MAX_SCALE,
+                ) {
+                    if (scale - cx.user_scale_factor()).abs() > 0.015 {
+                        cx.set_user_scale_factor(clamp_scale(scale));
+                    }
+                }
             }
             UiMsg::Frame => {
                 let inp = amp_to_db(self.shared.input_peak.load());
@@ -432,6 +448,12 @@ impl Model for Data {
             UiMsg::ZoomIn => {
                 let next = clamp_scale(cx.user_scale_factor() + 0.1);
                 cx.set_user_scale_factor(next);
+            }
+            UiMsg::ZoomFit => {
+                let next =
+                    platform_window::current_fit_scale(WINDOW_W, WINDOW_H, MIN_SCALE, MAX_SCALE)
+                        .unwrap_or(1.15);
+                cx.set_user_scale_factor(clamp_scale(next));
             }
         });
     }
@@ -1003,7 +1025,7 @@ const DEFAULT_SCALE: f64 = 0.84;
 
 /// Minimum and maximum uniform UI scale factors allowed by the zoom controls.
 const MIN_SCALE: f64 = 0.55;
-const MAX_SCALE: f64 = 1.80;
+const MAX_SCALE: f64 = 2.50;
 
 fn clamp_scale(scale: f64) -> f64 {
     if scale.is_finite() {
@@ -1014,7 +1036,10 @@ fn clamp_scale(scale: f64) -> f64 {
 }
 
 pub fn default_state() -> Arc<ViziaState> {
-    ViziaState::new_with_default_scale_factor(|| (WINDOW_W, WINDOW_H), DEFAULT_SCALE)
+    let initial_scale =
+        platform_window::standalone_initial_scale(WINDOW_W, WINDOW_H, MIN_SCALE, MAX_SCALE)
+            .unwrap_or(DEFAULT_SCALE);
+    ViziaState::new_with_default_scale_factor(|| (WINDOW_W, WINDOW_H), initial_scale)
 }
 
 /// The "on" parameter of the pedal with the given canonical index.
@@ -1083,6 +1108,7 @@ pub fn create(
             drag_hover_slot: None,
             deck_bounds: deck_bounds.clone(),
             wav_load: None,
+            window_configured: false,
         }
         .build(cx);
         StopTestSignalOnClose(shared.clone()).build(cx);
@@ -1142,7 +1168,7 @@ pub fn create(
                                 .child_left(Stretch(1.0))
                                 .child_right(Stretch(1.0))
                                 .height(Stretch(1.0));
-                                footer(cx);
+                                footer(cx, lang);
                             })
                             .child_space(Pixels(14.0))
                             .row_between(Pixels(10.0));
@@ -1157,8 +1183,8 @@ pub fn create(
                 .position_type(PositionType::SelfDirected)
                 .left(Stretch(1.0))
                 .top(Stretch(1.0))
-                .width(Pixels(20.0))
-                .height(Pixels(20.0));
+                .width(Pixels(26.0))
+                .height(Pixels(26.0));
         })
         .class("app");
     })
@@ -1640,15 +1666,20 @@ fn pedal_footswitch(
             .child_top(Stretch(1.0));
         }
         FootswitchStyle::VintagePad => {
-            // Vintage CE-1 recessed rubber stomp pad.
+            // Vintage CE-1 nameplate stamp + heavy-duty recessed rubber stomp pad.
             VStack::new(cx, |cx| {
+                Label::new(cx, stamp)
+                    .class("band-stamp")
+                    .width(Stretch(1.0))
+                    .text_align(TextAlign::Center)
+                    .bottom(Pixels(3.0));
                 Footswitch::new(cx, Data::params, move |p| on_param(p, idx), style)
                     .width(Pixels(126.0))
-                    .height(Pixels(54.0))
+                    .height(Pixels(48.0))
                     .left(Stretch(1.0))
                     .right(Stretch(1.0));
             })
-            .height(Pixels(62.0))
+            .height(Pixels(66.0))
             .child_top(Stretch(1.0));
         }
         FootswitchStyle::Chrome3Pdt => {
@@ -1794,13 +1825,21 @@ fn pedal_controls(cx: &mut Context, lang: i32, idx: usize, accent: [u8; 3], knob
 
 fn check_led_row(cx: &mut Context, idx: usize, accent: [u8; 3]) {
     HStack::new(cx, |cx| {
+        Label::new(cx, "CHECK")
+            .class("check-label")
+            .class("dim-text")
+            .right(Pixels(5.0))
+            .top(Stretch(1.0))
+            .bottom(Stretch(1.0));
         Led::new(
             cx,
             Data::params.map(move |p| on_param(p, idx).value()),
             accent,
         )
         .width(Pixels(8.0))
-        .height(Pixels(8.0));
+        .height(Pixels(8.0))
+        .top(Stretch(1.0))
+        .bottom(Stretch(1.0));
     })
     .height(Pixels(12.0))
     .child_left(Stretch(1.0))
@@ -2080,7 +2119,7 @@ fn midi_module(cx: &mut Context, lang: i32) {
     .row_between(Pixels(7.0));
 }
 
-fn footer(cx: &mut Context) {
+fn footer(cx: &mut Context, lang: i32) {
     HStack::new(cx, |cx| {
         Label::new(cx, Data::status)
             .class("status")
@@ -2099,6 +2138,13 @@ fn footer(cx: &mut Context) {
             .class("zoom-reset");
             Button::new(cx, |cx| cx.emit(UiMsg::ZoomIn), |cx| Label::new(cx, "+"))
                 .class("zoom-btn");
+            Button::new(
+                cx,
+                |cx| cx.emit(UiMsg::ZoomFit),
+                move |cx| Label::new(cx, tr(lang, "zoom_fit")),
+            )
+            .class("zoom-btn")
+            .class("zoom-reset");
         })
         .col_between(Pixels(3.0))
         .width(Auto)
@@ -2106,7 +2152,7 @@ fn footer(cx: &mut Context) {
         .right(Pixels(12.0));
         Label::new(cx, concat!("v", env!("CARGO_PKG_VERSION")))
             .class("version")
-            .right(Pixels(18.0))
+            .right(Pixels(24.0))
             .top(Stretch(1.0))
             .bottom(Stretch(1.0));
     })

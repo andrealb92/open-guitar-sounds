@@ -2,6 +2,7 @@
 pub mod editor;
 pub mod i18n;
 pub mod params;
+pub mod platform_window;
 pub mod test_signal;
 mod ui;
 

@@ -2,7 +2,7 @@ use ogs_core::pedal::{ControlKind, Pedal, PedalCategory, PedalControl, PedalMeta
 use ogs_dsp::biquad::{Biquad, BiquadKind};
 use ogs_dsp::oversample::Oversample4x;
 use ogs_dsp::smoother::Smoother;
-use ogs_dsp::util::{clamp, fast_tanh, DcBlock};
+use ogs_dsp::util::{clamp, fast_tanh, DcBlock, OnePoleLp};
 use ogs_dsp::waveshaper::diode_pair_clip;
 
 static CONTROLS: &[PedalControl] = &[
@@ -53,6 +53,8 @@ pub struct AmberDistortion {
     pre_hp: Biquad,
     pre_lp: Biquad,
     gain_stage: Biquad,
+    /// Models the 0.01uF smoothing capacitor across the DS-1 clipping diodes (at 4x rate).
+    diode_lp: OnePoleLp,
     post_tone_lp: Biquad,
     post_tone_hp: Biquad,
     os: Oversample4x,
@@ -73,6 +75,7 @@ impl Default for AmberDistortion {
             pre_hp: Biquad::new(),
             pre_lp: Biquad::new(),
             gain_stage: Biquad::new(),
+            diode_lp: OnePoleLp::new(),
             post_tone_lp: Biquad::new(),
             post_tone_hp: Biquad::new(),
             os: Oversample4x::new(),
@@ -88,7 +91,7 @@ impl Default for AmberDistortion {
 impl AmberDistortion {
     /// Output gain for the current level knob (audio taper, unity around 50%).
     fn output_gain(&self) -> f32 {
-        self.level * self.level * 2.2 + self.level * 0.5
+        self.level * self.level * 2.4 + self.level * 0.55
     }
 
     fn update_targets(&mut self) {
@@ -104,17 +107,20 @@ impl AmberDistortion {
 
     fn update_filters(&mut self) {
         let sr = self.sr;
-        // Pre-clipping shaping: tighten sub-bass so palm mutes stay punchy,
-        // focus upper-mid attack, and trim ultra-high fizz before hard clipping.
-        self.pre_hp.set(BiquadKind::HighPass, sr, 120.0, 0.707, 0.0);
-        self.pre_lp.set(BiquadKind::LowPass, sr, 6500.0, 0.707, 0.0);
-        self.gain_stage.set(BiquadKind::Peak, sr, 1100.0, 0.75, 3.5);
-        // Classic DS-1 passive tilt tone network: crossfades between a warm
-        // low-pass branch and a cutting high-pass branch (natural mid scoop at noon).
+        // DS-1 transistor booster + op-amp input shaping: 72 Hz HPF tightens
+        // sub-bass before hard clipping, 1.2 kHz peak gives crisp DS-1 attack.
+        self.pre_hp.set(BiquadKind::HighPass, sr, 72.0, 0.707, 0.0);
+        self.pre_lp.set(BiquadKind::LowPass, sr, 7000.0, 0.707, 0.0);
+        self.gain_stage.set(BiquadKind::Peak, sr, 1200.0, 0.8, 3.5);
+        // 0.01uF smoothing cap across the antiparallel silicon diodes (~5.5 kHz).
+        self.diode_lp.set_cutoff(sr * 4.0, 5500.0);
+        // Authentic Boss DS-1 passive tilt tone network:
+        // R17=6.8k, C12=0.1uF (~234 Hz LPF) vs R16=6.8k, C11=0.022uF (~1060 Hz HPF).
+        // Crossfading at noon naturally produces the iconic DS-1 ~500 Hz mid scoop.
         self.post_tone_lp
-            .set(BiquadKind::LowPass, sr, 420.0, 0.707, 0.0);
+            .set(BiquadKind::LowPass, sr, 234.0, 0.707, 0.0);
         self.post_tone_hp
-            .set(BiquadKind::HighPass, sr, 1150.0, 0.707, 0.0);
+            .set(BiquadKind::HighPass, sr, 1060.0, 0.707, 0.0);
     }
 }
 
@@ -135,6 +141,7 @@ impl Pedal for AmberDistortion {
         self.pre_hp.reset();
         self.pre_lp.reset();
         self.gain_stage.reset();
+        self.diode_lp.reset();
         self.post_tone_lp.reset();
         self.post_tone_hp.reset();
         self.os.reset();
@@ -148,21 +155,22 @@ impl Pedal for AmberDistortion {
         for s in buffer.iter_mut() {
             let dist = self.dist_sm.next();
             let level = self.level_sm.next();
-            let drive = 3.0 * 45.0f32.powf(dist);
-            let pre_push = 1.0 + dist * 2.5;
+            let drive = 3.5 * 45.0f32.powf(dist);
+            let pre_push = 1.0 + dist * 2.8;
             let mut x = self.pre_hp.process(*s);
             x = self.pre_lp.process(x);
             x = self.gain_stage.process(x);
-            // Run both the op-amp soft push and hard silicon diode clipper at
-            // 4x oversampling to prevent aliasing.
+            // Run op-amp push, hard silicon diode pair, and 0.01uF smoothing
+            // cap at 4x oversampling to prevent aliasing.
+            let diode_lp = &mut self.diode_lp;
             x = self.os.process(x, |v| {
                 let pushed = fast_tanh(v * pre_push);
-                diode_pair_clip(pushed, drive)
+                diode_lp.process(diode_pair_clip(pushed, drive))
             });
-            // DS-1 passive bass/treble tilt crossfade.
+            // Authentic DS-1 passive bass/treble tilt crossfade.
             let lo = self.post_tone_lp.process(x);
             let hi = self.post_tone_hp.process(x);
-            x = (lo * (1.0 - tone) + hi * tone) * 1.35;
+            x = (lo * (1.0 - tone) + hi * tone) * 1.65;
             x = self.dc.process(x);
             *s = clamp(x * level, -1.5, 1.5);
         }

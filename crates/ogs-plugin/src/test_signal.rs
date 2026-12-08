@@ -435,13 +435,16 @@ impl GuitarSynth {
             s.prepare(sr);
         }
         self.highpass
-            .set(BiquadKind::HighPass, sr, 70.0, 0.707, 0.0);
-        self.presence.set(BiquadKind::Peak, sr, 2_800.0, 1.2, 3.0);
+            .set(BiquadKind::HighPass, sr, 75.0, 0.707, 0.0);
+        // Subtle electric guitar body warmth around 210 Hz.
+        self.presence.set(BiquadKind::Peak, sr, 210.0, 1.2, 2.2);
+        // Passive magnetic guitar pickup RLC resonant peak (~3.4 kHz, Q=1.65)
+        // followed by natural coil inductance rolloff.
         self.lowpass.set(
             BiquadKind::LowPass,
             sr,
-            6_000.0_f32.min(sr * 0.45),
-            0.8,
+            3_400.0_f32.min(sr * 0.45),
+            1.65,
             0.0,
         );
         self.reset();

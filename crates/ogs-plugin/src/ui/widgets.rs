@@ -231,18 +231,27 @@ impl View for Knob {
         let end = (KNOB_SWEEP_DEG - 90.0).to_radians();
         let angle = start + (end - start) * value;
 
-        // Subtle printed scale ticks around the knob perimeter.
-        let tick_in = body_r * 1.08;
+        // Authentic printed scale ticks around the knob perimeter (bolder min/mid/max marks).
+        let tick_in = body_r * 1.07;
         let tick_out = ring_r;
-        let mut ticks = vg::Path::new();
+        let mut minor_ticks = vg::Path::new();
+        let mut major_ticks = vg::Path::new();
         for i in 0..=10 {
             let a = start + (end - start) * (i as f32 / 10.0);
-            ticks.move_to(cxp + a.cos() * tick_in, cyp + a.sin() * tick_in);
-            ticks.line_to(cxp + a.cos() * tick_out, cyp + a.sin() * tick_out);
+            let p = if i == 0 || i == 5 || i == 10 {
+                &mut major_ticks
+            } else {
+                &mut minor_ticks
+            };
+            p.move_to(cxp + a.cos() * tick_in, cyp + a.sin() * tick_in);
+            p.line_to(cxp + a.cos() * tick_out, cyp + a.sin() * tick_out);
         }
-        let mut tick_paint = vg::Paint::color(vg::Color::rgba(0, 0, 0, 75));
-        tick_paint.set_line_width(1.1);
-        canvas.stroke_path(&ticks, &tick_paint);
+        let mut tick_paint = vg::Paint::color(vg::Color::rgba(0, 0, 0, 88));
+        tick_paint.set_line_width(1.0);
+        canvas.stroke_path(&minor_ticks, &tick_paint);
+        let mut major_paint = vg::Paint::color(vg::Color::rgba(255, 255, 255, 90));
+        major_paint.set_line_width(1.5);
+        canvas.stroke_path(&major_ticks, &major_paint);
 
         // Soft cast shadow under the knob body.
         let shadow = vg::Paint::radial_gradient(
@@ -702,7 +711,7 @@ fn draw_footswitch_chrome(canvas: &mut Canvas, b: BoundingBox, pressed: bool, ho
     let (x, y) = (b.x + b.w * 0.5, b.y + b.h * 0.5);
     let r = size * 0.48;
 
-    // Flat washer.
+    // Flat chrome washer + serrated star lock-washer edge.
     let mut washer = vg::Path::new();
     washer.circle(x, y, r);
     canvas.fill_path(
@@ -712,10 +721,19 @@ fn draw_footswitch_chrome(canvas: &mut Canvas, b: BoundingBox, pressed: bool, ho
             y - r,
             x,
             y + r,
-            vg::Color::rgb(218, 222, 230),
-            vg::Color::rgb(96, 100, 110),
+            vg::Color::rgb(228, 232, 240),
+            vg::Color::rgb(90, 94, 106),
         ),
     );
+    let mut teeth = vg::Path::new();
+    for i in 0..16 {
+        let a = i as f32 / 16.0 * TAU;
+        teeth.move_to(x + a.cos() * (r * 0.88), y + a.sin() * (r * 0.88));
+        teeth.line_to(x + a.cos() * r, y + a.sin() * r);
+    }
+    let mut tp = vg::Paint::color(vg::Color::rgba(0, 0, 0, 85));
+    tp.set_line_width(1.0);
+    canvas.stroke_path(&teeth, &tp);
 
     // Hex nut.
     let nut_r = r * 0.84;
@@ -1057,84 +1075,202 @@ impl View for Plate {
         // Style-specific authentic hardware details.
         match self.style {
             EnclosureStyle::TubeOverdrive => {
-                // Iconic dark charcoal horizontal nameplate band across the middle of the TS body.
+                // Iconic TS-808/TS9 beveled shoulder inset & upper control panel trim.
+                let mut upper_trim = vg::Path::new();
+                upper_trim.rounded_rect(b.x + 8.0, b.y + 32.0, b.w - 16.0, b.h * 0.42, 6.0);
+                canvas.fill_path(&upper_trim, &vg::Paint::color(vg::Color::rgba(0, 0, 0, 18)));
+                let mut ut_p = vg::Paint::color(vg::Color::rgba(255, 255, 255, 42));
+                ut_p.set_line_width(1.0);
+                canvas.stroke_path(&upper_trim, &ut_p);
+
+                // Four subtle cast-aluminum corner screw bosses.
+                for (sx, sy) in [
+                    (b.x + 12.0, b.y + 12.0),
+                    (b.x + b.w - 12.0, b.y + 12.0),
+                    (b.x + 12.0, b.y + b.h - 12.0),
+                    (b.x + b.w - 12.0, b.y + b.h - 12.0),
+                ] {
+                    draw_phillips_screw(canvas, sx, sy, 3.0);
+                }
+
+                // Iconic dark charcoal horizontal nameplate band with twin silver pinstripes.
                 let band_y = b.y + b.h * 0.54;
                 let mut band = vg::Path::new();
-                band.rounded_rect(b.x + 12.0, band_y, b.w - 24.0, 26.0, 3.0);
-                canvas.fill_path(&band, &vg::Paint::color(vg::Color::rgba(14, 24, 18, 175)));
-                let mut hi = vg::Paint::color(vg::Color::rgba(255, 255, 255, 45));
-                hi.set_line_width(1.0);
+                band.rounded_rect(b.x + 10.0, band_y, b.w - 20.0, 26.0, 3.0);
+                canvas.fill_path(
+                    &band,
+                    &vg::Paint::linear_gradient(
+                        b.x,
+                        band_y,
+                        b.x,
+                        band_y + 26.0,
+                        vg::Color::rgb(24, 34, 28),
+                        vg::Color::rgb(12, 18, 14),
+                    ),
+                );
+                let mut hi = vg::Paint::color(vg::Color::rgba(220, 236, 226, 130));
+                hi.set_line_width(1.1);
                 canvas.stroke_path(&band, &hi);
+                let mut inner_line = vg::Path::new();
+                inner_line.rounded_rect(b.x + 13.0, band_y + 3.0, b.w - 26.0, 20.0, 2.0);
+                let mut il_p = vg::Paint::color(vg::Color::rgba(220, 236, 226, 48));
+                il_p.set_line_width(0.8);
+                canvas.stroke_path(&inner_line, &il_p);
             }
             EnclosureStyle::BossCompact => {
-                // Stepped upper recessed control deck (classic Boss 2-tier silhouette).
+                // Classic Boss 2-tier stepped upper control deck with deep molded wall shadow.
                 let deck_h = b.h * 0.50;
                 let mut deck = vg::Path::new();
                 deck.rounded_rect(b.x + 8.0, b.y + 30.0, b.w - 16.0, deck_h - 18.0, 6.0);
-                canvas.fill_path(&deck, &vg::Paint::color(vg::Color::rgba(0, 0, 0, 26)));
-                let mut deck_line = vg::Paint::color(vg::Color::rgba(0, 0, 0, 75));
-                deck_line.set_line_width(1.2);
+                canvas.fill_path(
+                    &deck,
+                    &vg::Paint::linear_gradient(
+                        b.x,
+                        b.y + 30.0,
+                        b.x,
+                        b.y + 12.0 + deck_h,
+                        vg::Color::rgba(0, 0, 0, 38),
+                        vg::Color::rgba(0, 0, 0, 12),
+                    ),
+                );
+                let mut deck_line = vg::Paint::color(vg::Color::rgba(0, 0, 0, 95));
+                deck_line.set_line_width(1.3);
                 canvas.stroke_path(&deck, &deck_line);
 
-                // Horizontal step ridge separating control deck from lower hinged treadle.
+                // Horizontal cast step ridge separating control deck from lower hinged treadle.
                 let ridge_y = b.y + deck_h + 15.0;
+                let mut ridge_sh = vg::Path::new();
+                ridge_sh.move_to(b.x + 5.0, ridge_y + 1.8);
+                ridge_sh.line_to(b.x + b.w - 5.0, ridge_y + 1.8);
+                let mut rsh_p = vg::Paint::color(vg::Color::rgba(0, 0, 0, 95));
+                rsh_p.set_line_width(2.0);
+                canvas.stroke_path(&ridge_sh, &rsh_p);
+
                 let mut ridge = vg::Path::new();
-                ridge.move_to(b.x + 6.0, ridge_y);
-                ridge.line_to(b.x + b.w - 6.0, ridge_y);
-                let mut rp = vg::Paint::color(vg::Color::rgba(255, 255, 255, 65));
+                ridge.move_to(b.x + 5.0, ridge_y);
+                ridge.line_to(b.x + b.w - 5.0, ridge_y);
+                let mut rp = vg::Paint::color(vg::Color::rgba(255, 255, 255, 85));
                 rp.set_line_width(1.5);
                 canvas.stroke_path(&ridge, &rp);
+
+                // Molded lower thumbscrew recess arc at the bottom center edge.
+                let mut recess = vg::Path::new();
+                recess.circle(b.x + b.w * 0.5, b.y + b.h - 12.0, 9.5);
+                canvas.fill_path(&recess, &vg::Paint::color(vg::Color::rgba(0, 0, 0, 52)));
             }
             EnclosureStyle::VintageChorus => {
-                // Brushed silver-blue upper faceplate with vintage double pinstripes.
+                // Classic 1976 CE-1 heavy steel console: brushed dark upper control bay,
+                // double vintage pinstripes, and 4 exposed corner Phillips screws.
                 let mut face = vg::Path::new();
-                face.rounded_rect(b.x + 9.0, b.y + 30.0, b.w - 18.0, b.h * 0.50, 6.0);
-                canvas.fill_path(&face, &vg::Paint::color(vg::Color::rgba(220, 232, 255, 22)));
-                let mut fp = vg::Paint::color(vg::Color::rgba(255, 255, 255, 68));
-                fp.set_line_width(1.1);
+                face.rounded_rect(b.x + 9.0, b.y + 30.0, b.w - 18.0, b.h * 0.51, 6.0);
+                canvas.fill_path(
+                    &face,
+                    &vg::Paint::linear_gradient(
+                        b.x,
+                        b.y + 30.0,
+                        b.x,
+                        b.y + 30.0 + b.h * 0.51,
+                        vg::Color::rgba(14, 24, 46, 130),
+                        vg::Color::rgba(8, 14, 30, 150),
+                    ),
+                );
+                let mut fp = vg::Paint::color(vg::Color::rgba(232, 238, 248, 125));
+                fp.set_line_width(1.2);
                 canvas.stroke_path(&face, &fp);
+
+                let mut inner_rule = vg::Path::new();
+                inner_rule.rounded_rect(b.x + 12.5, b.y + 33.5, b.w - 25.0, b.h * 0.51 - 7.0, 4.0);
+                let mut ir_p = vg::Paint::color(vg::Color::rgba(232, 238, 248, 42));
+                ir_p.set_line_width(0.8);
+                canvas.stroke_path(&inner_rule, &ir_p);
+
+                for (sx, sy) in [
+                    (b.x + 11.0, b.y + 11.0),
+                    (b.x + b.w - 11.0, b.y + 11.0),
+                    (b.x + 11.0, b.y + b.h - 11.0),
+                    (b.x + b.w - 11.0, b.y + b.h - 11.0),
+                ] {
+                    draw_phillips_screw(canvas, sx, sy, 3.6);
+                }
             }
             EnclosureStyle::MxrCompact => {
-                // Clean minimalist dark printed perimeter frame (Phase 90 classic graphic).
-                let mut frame = vg::Path::new();
-                frame.rounded_rect(b.x + 9.0, b.y + 9.0, b.w - 18.0, b.h - 18.0, 5.0);
-                let mut fp = vg::Paint::color(vg::Color::rgba(24, 14, 6, 130));
-                fp.set_line_width(1.6);
-                canvas.stroke_path(&frame, &fp);
+                // Iconic MXR Phase 90 double-line black printed perimeter frame.
+                let mut outer = vg::Path::new();
+                outer.rounded_rect(b.x + 8.0, b.y + 8.0, b.w - 16.0, b.h - 16.0, 5.0);
+                let mut op = vg::Paint::color(vg::Color::rgba(22, 12, 4, 165));
+                op.set_line_width(1.8);
+                canvas.stroke_path(&outer, &op);
+
+                let mut inner = vg::Path::new();
+                inner.rounded_rect(b.x + 11.5, b.y + 11.5, b.w - 23.0, b.h - 23.0, 3.5);
+                let mut ip = vg::Paint::color(vg::Color::rgba(22, 12, 4, 85));
+                ip.set_line_width(0.9);
+                canvas.stroke_path(&inner, &ip);
             }
             EnclosureStyle::BoutiqueCab => {
-                // Woven speaker grill cloth band across the lower section + warm brass pinstripe.
-                let grill_y = b.y + b.h - 86.0;
-                let grill_h = 74.0;
+                // Woven vintage speaker grill cloth band across the lower section,
+                // subtle 12" speaker cone depth behind the cloth, and brass piping.
+                let grill_y = b.y + b.h - 88.0;
+                let grill_h = 76.0;
                 let mut grill = vg::Path::new();
                 grill.rounded_rect(b.x + 10.0, grill_y, b.w - 20.0, grill_h, 6.0);
-                canvas.fill_path(&grill, &vg::Paint::color(vg::Color::rgb(18, 19, 23)));
+                canvas.fill_path(&grill, &vg::Paint::color(vg::Color::rgb(16, 17, 21)));
 
-                // Cross-hatch speaker cloth weave.
+                // Subtle speaker cone & dust-cap depth behind the grill cloth.
+                let spk_x = b.x + b.w * 0.5;
+                let spk_y = grill_y + grill_h * 0.5;
+                let mut cone = vg::Path::new();
+                cone.circle(spk_x, spk_y, 31.0);
+                canvas.fill_path(
+                    &cone,
+                    &vg::Paint::radial_gradient(
+                        spk_x,
+                        spk_y,
+                        8.0,
+                        32.0,
+                        vg::Color::rgba(54, 48, 40, 68),
+                        vg::Color::rgba(10, 11, 14, 0),
+                    ),
+                );
+                let mut cap = vg::Path::new();
+                cap.circle(spk_x, spk_y, 11.0);
+                canvas.fill_path(&cap, &vg::Paint::color(vg::Color::rgba(10, 11, 14, 120)));
+
+                // Basketweave speaker cloth threads (golden tan + charcoal).
                 let mut weave = vg::Path::new();
-                let mut x = b.x + 14.0;
-                while x < b.x + b.w - 14.0 {
+                let mut x = b.x + 13.0;
+                while x < b.x + b.w - 13.0 {
                     weave.move_to(x, grill_y + 3.0);
                     weave.line_to(x, grill_y + grill_h - 3.0);
-                    x += 5.0;
+                    x += 4.5;
                 }
-                let mut y = grill_y + 4.0;
+                let mut y = grill_y + 3.5;
                 while y < grill_y + grill_h - 3.0 {
-                    weave.move_to(b.x + 14.0, y);
-                    weave.line_to(b.x + b.w - 14.0, y);
-                    y += 5.0;
+                    weave.move_to(b.x + 13.0, y);
+                    weave.line_to(b.x + b.w - 13.0, y);
+                    y += 4.5;
                 }
-                let mut wp = vg::Paint::color(vg::Color::rgba(205, 175, 118, 28));
+                let mut wp = vg::Paint::color(vg::Color::rgba(216, 184, 122, 34));
                 wp.set_line_width(1.0);
                 canvas.stroke_path(&weave, &wp);
 
-                // Warm brass pinstripe above grill cloth.
+                // Warm brass amp piping pinstripe above grill cloth.
                 let mut brass = vg::Path::new();
-                brass.move_to(b.x + 12.0, grill_y - 3.0);
-                brass.line_to(b.x + b.w - 12.0, grill_y - 3.0);
-                let mut bp = vg::Paint::color(vg::Color::rgba(232, 184, 88, 165));
-                bp.set_line_width(1.4);
+                brass.move_to(b.x + 11.0, grill_y - 3.0);
+                brass.line_to(b.x + b.w - 11.0, grill_y - 3.0);
+                let mut bp = vg::Paint::color(vg::Color::rgba(238, 190, 92, 195));
+                bp.set_line_width(1.6);
                 canvas.stroke_path(&brass, &bp);
+
+                // Four dark chrome corner amp-protector screws.
+                for (sx, sy) in [
+                    (b.x + 11.0, b.y + 11.0),
+                    (b.x + b.w - 11.0, b.y + 11.0),
+                    (b.x + 11.0, b.y + b.h - 11.0),
+                    (b.x + b.w - 11.0, b.y + b.h - 11.0),
+                ] {
+                    draw_phillips_screw(canvas, sx, sy, 3.0);
+                }
             }
         }
 
@@ -1157,6 +1293,36 @@ impl View for Plate {
         edge_paint.set_line_width(1.5);
         canvas.stroke_path(&edge, &edge_paint);
     }
+}
+
+/// Draws a recessed Phillips-head stainless steel enclosure screw.
+fn draw_phillips_screw(canvas: &mut Canvas, cx: f32, cy: f32, r: f32) {
+    let mut head = vg::Path::new();
+    head.circle(cx, cy, r);
+    canvas.fill_path(
+        &head,
+        &vg::Paint::radial_gradient(
+            cx - r * 0.3,
+            cy - r * 0.3,
+            0.0,
+            r * 1.3,
+            vg::Color::rgb(218, 222, 230),
+            vg::Color::rgb(68, 72, 82),
+        ),
+    );
+    let mut rim = vg::Paint::color(vg::Color::rgba(0, 0, 0, 140));
+    rim.set_line_width(0.8);
+    canvas.stroke_path(&head, &rim);
+
+    let slot = r * 0.58;
+    let mut cross = vg::Path::new();
+    cross.move_to(cx - slot, cy);
+    cross.line_to(cx + slot, cy);
+    cross.move_to(cx, cy - slot);
+    cross.line_to(cx, cy + slot);
+    let mut sp = vg::Paint::color(vg::Color::rgba(14, 16, 20, 185));
+    sp.set_line_width(1.0);
+    canvas.stroke_path(&cross, &sp);
 }
 
 /// A translucent overlay that subtly darkens a pedal while it is bypassed.

@@ -157,46 +157,67 @@ impl IrData {
     }
 
     /// Built-in default cab IR (synthetic, royalty-free, generated).
-    /// Models a close-mic'd 1x12 guitar cabinet with speaker excursion rolloff,
-    /// enclosure resonance, midrange voicing, cone notch, and steep top-end
-    /// speaker rolloff, normalized to unity passband gain.
+    /// Models a close-mic'd 1x12 Celestion-style guitar cabinet with speaker
+    /// excursion rolloff, closed-back cabinet resonance, wooden enclosure early
+    /// reflections, multi-mode cone breakup texture, and steep top-end voice-coil
+    /// rolloff, normalized to unity passband gain.
     pub fn builtin_default(sr: u32) -> Self {
         let sr_clamped = sr.max(8_000);
         let sr_eff = sr_clamped as f32;
-        let len = ((sr_eff * 0.010_67).round() as usize).clamp(256, 1024);
+        let len = ((sr_eff * 0.016).round() as usize).clamp(384, 1536);
         let mut samples = vec![0.0f32; len];
 
-        // Unit impulse plus subtle damped enclosure reflections.
+        // Direct speaker cone impulse plus diffused wooden cabinet early
+        // reflections (back wall, side walls, baffle edge diffraction).
         samples[0] = 1.0;
-        for (delay_ms, gain) in [(1.3f32, -0.14f32), (2.7, 0.08), (4.1, -0.04)] {
+        for (delay_ms, gain) in [
+            (0.65f32, -0.18f32),
+            (1.35, 0.14),
+            (2.15, -0.11),
+            (3.05, 0.085),
+            (4.20, -0.06),
+            (5.60, 0.042),
+            (7.30, -0.028),
+            (9.40, 0.018),
+            (11.80, -0.010),
+        ] {
             let idx = (delay_ms * 0.001 * sr_eff).round() as usize;
             if idx < len {
                 samples[idx] += gain;
             }
         }
 
-        // Speaker + dynamic-mic acoustic shaping chain.
+        // Speaker + dynamic-mic acoustic shaping chain (12" guitar speaker + SM57 off-axis).
         let mut hp = Biquad::new();
-        hp.set(BiquadKind::HighPass, sr_eff, 80.0, 0.707, 0.0);
+        hp.set(BiquadKind::HighPass, sr_eff, 82.0, 0.78, 0.0);
 
         let mut cab_thump = Biquad::new();
-        cab_thump.set(BiquadKind::Peak, sr_eff, 115.0, 1.4, 3.5);
+        cab_thump.set(BiquadKind::Peak, sr_eff, 108.0, 1.5, 4.0);
+
+        let mut low_mid_punch = Biquad::new();
+        low_mid_punch.set(BiquadKind::Peak, sr_eff, 235.0, 1.1, 1.8);
 
         let mut box_dip = Biquad::new();
-        box_dip.set(BiquadKind::Peak, sr_eff, 420.0, 1.1, -3.0);
+        box_dip.set(BiquadKind::Peak, sr_eff, 440.0, 1.25, -3.8);
+
+        let mut vocal_mid = Biquad::new();
+        vocal_mid.set(BiquadKind::Peak, sr_eff, 1550.0, 1.1, 2.5);
 
         let mut presence = Biquad::new();
-        presence.set(BiquadKind::Peak, sr_eff, 2100.0, 1.3, 3.5);
+        presence.set(BiquadKind::Peak, sr_eff, 2450.0, 1.8, 3.2);
 
-        let mut cone_notch = Biquad::new();
-        cone_notch.set(BiquadKind::Peak, sr_eff, 3800.0, 3.5, -5.0);
+        let mut cone_notch1 = Biquad::new();
+        cone_notch1.set(BiquadKind::Peak, sr_eff, 3550.0, 4.0, -5.5);
+
+        let mut cone_peak = Biquad::new();
+        cone_peak.set(BiquadKind::Peak, sr_eff, 4150.0, 3.2, 2.0);
 
         let mut lp1 = Biquad::new();
         lp1.set(
             BiquadKind::LowPass,
             sr_eff,
-            4800.0_f32.min(sr_eff * 0.45),
-            0.85,
+            4500.0_f32.min(sr_eff * 0.45),
+            0.9,
             0.0,
         );
 
@@ -204,7 +225,7 @@ impl IrData {
         lp2.set(
             BiquadKind::LowPass,
             sr_eff,
-            5600.0_f32.min(sr_eff * 0.45),
+            5200.0_f32.min(sr_eff * 0.45),
             0.707,
             0.0,
         );
@@ -213,9 +234,12 @@ impl IrData {
             let mut y = *s;
             y = hp.process(y);
             y = cab_thump.process(y);
+            y = low_mid_punch.process(y);
             y = box_dip.process(y);
+            y = vocal_mid.process(y);
             y = presence.process(y);
-            y = cone_notch.process(y);
+            y = cone_notch1.process(y);
+            y = cone_peak.process(y);
             y = lp1.process(y);
             y = lp2.process(y);
             *s = y;
