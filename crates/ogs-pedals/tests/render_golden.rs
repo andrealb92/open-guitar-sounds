@@ -20,21 +20,19 @@ const BLOCK: usize = 4800;
 const CLIP_RAIL: f32 = 2.0;
 
 /// Relative tolerance for the level metrics (`rms`, `rail_fraction`, per-block RMS), with an
-/// absolute floor for near-silent blocks. The board output is saturated, so these barely move
-/// across platforms and the tight bound is kept.
+/// absolute floor for near-silent blocks. Level metrics vary little across platforms, so the tight
+/// bound is kept.
 const REL_TOL: f32 = 2e-3;
 const ABS_TOL: f32 = 1e-5;
 
 /// Relative tolerance for the per-block first-difference RMS.
 ///
-/// This metric depends on the exact waveform shape of a clipped signal, so it is the most sensitive
+/// This metric depends on the exact waveform shape across the chain, so it is the most sensitive
 /// to floating-point differences between platforms: the references were calibrated on macOS
 /// (aarch64), while Linux and Windows (x86_64) use a different libm (`sin`, `exp`, `tanh`) and
-/// different FMA and vectorization choices. CI on Linux and Windows deviated by about 0.2%
-/// (0.5181 vs 0.5193, 0.5298 vs 0.5287), and the same bound is confirmed by every run on the three
-/// platforms. 2% leaves roughly a 10x margin over that, and is still far below any audible or
-/// behavioural change: a real change to a pedal parameter or to the DSP shifts this metric by
-/// several percent or more.
+/// different FMA and vectorization choices. 2% leaves ample margin over cross-platform libm drift
+/// while remaining far below any audible or behavioural change: a real change to a pedal parameter
+/// or to the DSP shifts this metric by several percent or more.
 const DIFF_REL_TOL: f32 = 2e-2;
 
 struct Golden {

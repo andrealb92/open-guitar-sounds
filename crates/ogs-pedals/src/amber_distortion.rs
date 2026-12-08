@@ -178,7 +178,6 @@ impl Pedal for AmberDistortion {
             _ => {}
         }
         self.update_targets();
-        self.update_filters();
     }
     fn get_param(&self, id: &str) -> f32 {
         match id {

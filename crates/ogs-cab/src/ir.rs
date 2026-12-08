@@ -161,7 +161,8 @@ impl IrData {
     /// enclosure resonance, midrange voicing, cone notch, and steep top-end
     /// speaker rolloff, normalized to unity passband gain.
     pub fn builtin_default(sr: u32) -> Self {
-        let sr_eff = sr.max(8_000) as f32;
+        let sr_clamped = sr.max(8_000);
+        let sr_eff = sr_clamped as f32;
         let len = ((sr_eff * 0.010_67).round() as usize).clamp(256, 1024);
         let mut samples = vec![0.0f32; len];
 
@@ -251,7 +252,7 @@ impl IrData {
 
         Self {
             samples,
-            sample_rate: sr,
+            sample_rate: sr_clamped,
             name: "Built-in 1x12 (synthetic)".into(),
         }
     }
@@ -321,5 +322,13 @@ mod tests {
         assert_eq!(source.samples.len(), 8192);
         assert_eq!(source.samples[6000], 1.0);
         assert_eq!(source.samples[1], 0.0);
+    }
+
+    #[test]
+    fn builtin_default_clamps_low_sample_rate_metadata() {
+        let ir = IrData::builtin_default(0);
+        assert_eq!(ir.sample_rate, 8_000);
+        assert!(!ir.samples.is_empty());
+        assert!(ir.samples.iter().all(|s| s.is_finite()));
     }
 }
